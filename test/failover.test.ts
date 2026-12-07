@@ -7978,6 +7978,27 @@ test("a 12 h Retry-After is honoured in full for the session, not capped at 6 h"
 	} finally { await t.fire("session_shutdown"); }
 });
 
+test("a 12 h Retry-After keeps using a healthy fallback at hour seven and returns after hour twelve", async () => {
+	const t = externalClaudeSetup();
+	t.ctx.sessionManager = { getBranch: () => [] };
+	try {
+		await t.fire("session_start");
+		await t.fire("after_provider_response", { status: 429, headers: { "retry-after": "43200" } });
+		await finishError(t, EXTERNAL_CLAUDE_MODEL.provider, EXTERNAL_CLAUDE_MODEL.id, EXTERNAL_CLAUDE_429);
+		assert.equal(t.ctx.model.provider, "anthropic");
+		assert.equal(t.readState().exhaustedUntilByProvider?.[EXTERNAL_CLAUDE_MODEL.provider], undefined, "nothing is persisted");
+		await withClock(7 * 60 * 60_000, async () => {
+			assert.deepEqual(await t.input("seven hours later"), { action: "continue" });
+			await t.fire("before_agent_start", { messageType: "user" });
+			assert.equal(t.ctx.model.provider, "anthropic", "fallback stays active while the 12 h Retry-After holds");
+		});
+		await withClock(12 * 60 * 60_000 + 1_000, async () => {
+			assert.deepEqual(await t.input("after twelve hours"), { action: "continue" });
+			assert.deepEqual(t.ctx.model, EXTERNAL_CLAUDE_MODEL, "original provider becomes eligible once 12 h expires");
+		});
+	} finally { await t.fire("session_shutdown"); }
+});
+
 test("a waiting provider with no ready fallback blocks preflight after the fallback also refuses", async () => {
 	// Reviewer scenario: claude-code 429 Retry-After 120 moves the task to Anthropic, then
 	// Anthropic refuses too. The next prompt must not be sent anywhere until a route is ready.
@@ -7988,9 +8009,11 @@ test("a waiting provider with no ready fallback blocks preflight after the fallb
 		assert.equal(t.ctx.model.provider, "anthropic");
 		await t.fire("after_provider_response", { status: 429, headers: { "Retry-After": "120" } });
 		await finishError(t, "anthropic", t.ctx.model.id, "429 rate_limit_error: This request would exceed your account's rate limit");
-		t.ctx.ui.setEditorText = () => {};
+		const editor: string[] = [];
+		t.ctx.ui.setEditorText = (text: string) => { editor.push(text); };
 		t.ctx.ui.getEditorText = () => "";
 		assert.deepEqual(await t.input("blocked prompt"), { action: "handled" });
+		assert.deepEqual(editor, ["blocked prompt"], "held prompt text is returned to the editor");
 		assert.match(t.rec.notifies.at(-1) ?? "", /prompt was not sent because (claude-code|anthropic)/);
 	} finally { await t.fire("session_shutdown"); }
 });

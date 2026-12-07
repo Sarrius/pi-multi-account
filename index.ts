@@ -8727,6 +8727,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		watchdogAborting = false;
 		expectingInjectedContinuation = false;
 		startFreshFailoverChain();
+		inFlightRetry = undefined;
 		clearPendingContinuation();
 		if (queuedInputWakeTimer) {
 			clearTimeout(queuedInputWakeTimer);
@@ -8927,6 +8928,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		continuationDispatchedForAgentTurn = false;
 		expectingInjectedContinuation = false;
 		endResumeWatch();
+		inFlightRetry = undefined;
 		if (hasPendingResume()) clearPendingContinuation();
 		logEvent("user_control_claimed", { session: sessionInstanceId, reason, epoch: chainEpoch });
 	}
@@ -9698,6 +9700,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		activeCooldownFailureByProvider.delete(provider);
 		unmanagedLimitBackoffs.delete(provider);
 		if (deferredUnmanagedModel?.provider === provider) deferredUnmanagedModel = undefined;
+		if (inFlightRetry?.provider === provider) inFlightRetry = undefined;
 		invalidatedByProvider.delete(provider);
 		exhaustedUntilByProvider.delete(provider);
 		limitRefusalByProvider.delete(provider);
@@ -10269,6 +10272,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			discoveredCodexModelOrder = [];
 			responseCooldownHints.clear();
 			unmanagedRefusal = undefined;
+			inFlightRetry = undefined;
 			handledAssistantErrors.clear();
 			currentPromptSwitch = undefined;
 			chainEpoch++;
@@ -10342,6 +10346,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 				else unmanagedLimitBackoffs.delete(arg1);
 				responseCooldownHints.delete(arg1);
 				if (unmanagedRefusal && parseTarget(unmanagedRefusal.model)?.provider === arg1) unmanagedRefusal = undefined;
+				if (inFlightRetry?.provider === arg1) inFlightRetry = undefined;
 				activeCooldownFailureByProvider.delete(arg1);
 				limitStreakByProvider.delete(arg1);
 				ctx.ui.notify(stillRefusedThisTask
@@ -10368,6 +10373,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			authFailures.clear();
 			responseCooldownHints.clear();
 			unmanagedRefusal = undefined;
+			inFlightRetry = undefined;
 			handledAssistantErrors.clear();
 			usageByProvider.clear();
 			usageErrors.clear();
@@ -12643,6 +12649,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		unmanagedLimitBackoffs.clear();
 		activeCooldownFailureByProvider.clear();
 		deferredUnmanagedModel = undefined;
+		inFlightRetry = undefined;
 		hostOwnsSessionModel = typeof ctx?.sessionManager?.getBranch === "function";
 		const rawSessionId = ctx?.sessionManager?.getSessionId?.();
 		const sessionId = typeof rawSessionId === "string" && rawSessionId.length > 0
@@ -12862,6 +12869,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		failoverPinnedProvider = undefined;
 		responseCooldownHints.clear();
 		unmanagedRefusal = undefined;
+		inFlightRetry = undefined;
 		handledAssistantErrors.clear();
 		ctx?.ui?.setStatus?.("multi-account-quota", undefined);
 	});
@@ -13155,6 +13163,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		automaticModelTarget = undefined;
 		responseCooldownHints.clear();
 		unmanagedRefusal = undefined;
+		inFlightRetry = undefined;
 		handledAssistantErrors.clear();
 		captureDesiredThinking(ctx); // remember the level BEFORE any failover can clamp it
 		refreshDiscovery(false, ctx); // also refresh Pi's in-memory AuthStorage
@@ -13481,6 +13490,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			if (payment === "credits") {
 				// The provider itself names the account's credit balance as the limit. That is
 				// account state, not a request rate, so it keeps the persisted provider cooldown.
+				if (deferredUnmanagedModel?.provider === provider) deferredUnmanagedModel = undefined;
 				await switchToFallback(ctx, failedModel, "external provider out of credits", config.cooldownMs, {
 					scope: "provider", waitForQuotaRecovery: true, cooldownCause: "out of credits",
 				});
