@@ -8,12 +8,25 @@ import { googleHelpersURL } from "../google-transport/host-helpers.ts";
 // Pi binds this bare import to its host. The extension may have no physical SDK, or a stale peer.
 const loadGoogleHelpers = async () => {
  const { getPackageDir } = await import("@earendil-works/pi-coding-agent");
- return import(googleHelpersURL(getPackageDir())) as Promise<typeof import("@earendil-works/pi-ai/api/google-shared") & {
- usesGoogleThinkingLevel(model: Model<"google-generative-ai">): boolean;
- toGoogleThinkingLevel(level: "minimal" | "low" | "medium" | "high"): string;
- getDisabledGoogleThinkingConfig(model: Model<"google-generative-ai">): unknown;
+ return import(googleHelpersURL(getPackageDir())) as Promise<Omit<typeof import("@earendil-works/pi-ai/api/google-shared"),
+  "resolveGoogleThinkingLevel" | "toGoogleThinkingLevel" | "supportsGoogleStrictToolSampling"> & {
+  resolveGoogleThinkingLevel(model: Model<"google-generative-ai">, level: NonNullable<SimpleStreamOptions["reasoning"]>): "minimal" | "low" | "medium" | "high" | "xhigh";
+  usesGoogleThinkingLevel(model: Model<"google-generative-ai">): boolean;
+  toGoogleThinkingLevel(level: "minimal" | "low" | "medium" | "high" | "xhigh"): string;
+  getDisabledGoogleThinkingConfig(model: Model<"google-generative-ai">): unknown;
+  supportsGoogleStrictToolSampling?: (modelOrId: any) => boolean;
  }>;
 };
+
+export function resolveAntigravityStrictToolSampling(
+ helper: ((modelOrId: any) => boolean) | undefined,
+ model: Model<"google-generative-ai">,
+ isClaude = model.id.startsWith("claude-"),
+): boolean {
+ if (typeof helper !== "function") return !isClaude && !model.id.startsWith("gpt-oss-");
+ // Pi 1.7+ accepts the Model (honoring compat.supportsStrictMode); Pi 1.5–1.6 expects model.id.
+ try { return helper(model); } catch { return helper(model.id); }
+}
 import { createGoogleReplayCache } from "../google-transport/replay.ts";
 import { events } from "../google-transport/sse.ts";
 import { operationSignal, record, cancellable } from "../google-transport/http.ts";
@@ -68,9 +81,10 @@ export function createAntigravityStream(models: readonly Model<Api>[], options: 
       if (usesGoogleThinkingLevel(nativeModel)) {
        generationConfig.thinkingConfig = { thinkingLevel: toGoogleThinkingLevel(level), includeThoughts: true };
       } else {
+       const budgetLevel = level === "xhigh" ? "high" : level;
        const budgets = { minimal: model.id.includes("flash-lite") ? 512 : 128, low: 2048, medium: 8192,
         high: model.id.includes("2.5-pro") ? 32768 : 24576 };
-       generationConfig.thinkingConfig = { thinkingBudget: request.thinkingBudgets?.[level] ?? budgets[level], includeThoughts: true };
+       generationConfig.thinkingConfig = { thinkingBudget: request.thinkingBudgets?.[budgetLevel] ?? budgets[budgetLevel], includeThoughts: true };
       }
      } else generationConfig.thinkingConfig = getDisabledGoogleThinkingConfig(nativeModel);
     }
@@ -83,9 +97,7 @@ export function createAntigravityStream(models: readonly Model<Api>[], options: 
      authHeaders.set("anthropic-beta", "interleaved-thinking-2025-05-14");
     }
     const isClaude = nativeModel.id.startsWith("claude-");
-    const supportsStrict = typeof supportsGoogleStrictToolSampling === "function"
-     ? supportsGoogleStrictToolSampling(nativeModel.id)
-     : !isClaude && !nativeModel.id.startsWith("gpt-oss-");
+    const supportsStrict = resolveAntigravityStrictToolSampling(supportsGoogleStrictToolSampling, nativeModel, isClaude);
     const payload = { contents: convertMessages(nativeModel, normalized),
      systemInstruction: { parts: [{ text: getCurrentSystemPrompt(normalized.messages) }] },
      tools: convertTools(tools.map(tool => ({ ...tool, parameters: antigravityParameters(tool.parameters, isClaude) as typeof tool.parameters })), true, supportsStrict), generationConfig,

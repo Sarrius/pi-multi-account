@@ -8,6 +8,7 @@ import { authorization, REDIRECT } from "../antigravity/oauth.ts";
 import { BASE, ID, STREAM, PROJECT_HEADER, project } from "../antigravity/transport.ts";
 import { parseCatalog } from "../antigravity/catalog.ts";
 import { antigravityParameters } from "../antigravity/schema.ts";
+import { resolveAntigravityStrictToolSampling } from "../antigravity/stream.ts";
 nodeTest("unsupported hosts reject Antigravity without guessing transcript compatibility", {skip:supportsNativeTranscript}, () => {
  assert.throws(() => antigravityProvider(), /requires modern native transcript APIs/);
 });
@@ -142,6 +143,17 @@ nodeTest("Claude union projection preserves overlapping alternatives", () => {
  const disjoint = { anyOf: [{ type: "boolean" }, { type: "object" }] };
  assert.deepEqual(antigravityParameters(disjoint, true), { oneOf: disjoint.anyOf });
  assert.deepEqual(antigravityParameters(disjoint), disjoint);
+});
+
+nodeTest("strict tool sampling adapter supports both Pi <=1.6 modelId and Pi 1.7+ Model signatures", () => {
+ const model = { id: "gemini-4-argon-high", compat: { supportsStrictMode: false } } as any;
+ const pi16 = (modelId: string) => modelId.toLowerCase().includes("gemini-4");
+ const pi17 = (m: { id: string; compat?: { supportsStrictMode?: boolean } }) =>
+  m.compat?.supportsStrictMode ?? m.id.toLowerCase().includes("gemini-4");
+ assert.equal(resolveAntigravityStrictToolSampling(pi16, model, false), true);
+ assert.equal(resolveAntigravityStrictToolSampling(pi17, model, false), false);
+ assert.equal(resolveAntigravityStrictToolSampling(undefined, model, false), true);
+ assert.equal(resolveAntigravityStrictToolSampling(undefined, { id: "claude-opus-4-6" } as any, true), false);
 });
 
 for (const strict of ["prefer", "require"] as const) test(`Claude constrained sampling ${strict} honors unsupported strict capability`, async () => {
