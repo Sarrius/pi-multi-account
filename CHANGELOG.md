@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/multi-account reset <provider>` clears only that provider's cooldowns. The change is written under the state-file lock first and memory is updated only after that write succeeds. If another Pi process holds the lock, nothing changes and the command says so. Once the write has landed, the reset is reported as done even if the merged file contains another session's entry this build cannot read; that entry is skipped and left on disk. An unknown provider name is reported and changes nothing.
 - Cooldown notices name the provider, the cause, and the local expiry time with the remaining delay, plus the reset command.
 
+### Fixed
+
+- **Pi 1.7 / 1.8 host compatibility in Antigravity streams.** Adapt to `@earendil-works/pi-ai` 1.7+ passing `Model` (instead of `model.id`) to `supportsGoogleStrictToolSampling` and returning `"xhigh"` from `resolveGoogleThinkingLevel` (clamping token-budget models to `"high"`), while preserving compatibility with Pi 0.85.1–1.6.0. Added Pi `1.7.0` and `1.8.0` to the CI host-compatibility matrix and grouped `@earendil-works/*` in Dependabot so SDK packages update together.
+
 ## [1.29.0] — 2026-11-24
 
 ### Added

@@ -4,6 +4,10 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    groups:
+      pi-sdk:
+        patterns:
+          - "@earendil-works/*"
     ignore:
       - dependency-name: typescript
         update-types: ["version-update:semver-major"]
