@@ -42,7 +42,9 @@ process.env.PI_CODING_AGENT_DIR = AGENT_DIR;
 // the first instance would own the port for the whole file and every later publication test
 // would silently exercise the non-owner path instead. `reuseSlotProxyPort` is how a test asks
 // for the opposite — a second instance contending for a port the first one still holds.
-let nextSlotProxyPort = 41500;
+// Stay below the Linux ephemeral range: a concurrent client socket can otherwise
+// take the next fixture port, leaving this test without a published models.json.
+let nextSlotProxyPort = 21500;
 function currentSlotProxyPort(): number {
 	return Number(process.env.PI_MULTI_ACCOUNT_SLOT_PROXY_PORT);
 }
@@ -13993,7 +13995,12 @@ test("opaque Anthropic expiry accepts seconds and refreshes inside the flight sl
 		} } });
 		const originalFetch = globalThis.fetch;
 		let refreshes = 0;
-		t.ctx.modelRegistry.authStorage.forceRefreshProvider = async () => { refreshes++; return { status: "refreshed" }; };
+		t.ctx.modelRegistry.authStorage.forceRefreshProvider = async (id: string) => {
+			refreshes++;
+			const hidden = readProxyOAuthSidecar();
+			writeProxyOAuthSidecar({ ...hidden, [id]: { ...hidden[id], access: "fresh-fixture", expires: Date.now() + 3600_000 } });
+			return { status: "refreshed" };
+		};
 		try {
 			await t.fire("session_start");
 			const slot = JSON.parse(readFileSync(MODELS, "utf8")).providers["anthropic-account-2"];
@@ -14007,6 +14014,64 @@ test("opaque Anthropic expiry accepts seconds and refreshes inside the flight sl
 		}
 	}
 });
+
+for (const [outcome, expectedStatus] of [
+	["unsupported", "unsupported"], ["transient", "transient"], ["terminal", "terminal"], ["throw", "transient"],
+	["unpersisted", "unusable"], ["replaced", "terminal"], ["removed", "unusable"],
+] as const) {
+	test(`issue 132: expired proxy credential is not forwarded on ${outcome}`, async () => {
+		rmSync(MODELS, { force: true });
+		rmSync(DEBUG_LOG, { force: true });
+		const id = "anthropic-account-2";
+		const old = { type: "oauth", access: "fixture-stale", refresh: "fixture-refresh", expires: Date.now() - 1000 };
+		const t = setup({ accounts: { [id]: old }, config: { debugLog: true } });
+		const realFetch = globalThis.fetch;
+		const detail = "private-exchange-diagnostic";
+		let upstream = 0, attempts = 0;
+		t.ctx.modelRegistry.authStorage = outcome === "unsupported" ? { set: () => assert.fail("no unlocked fallback") } : {
+			forceRefreshProvider: async () => {
+				attempts++;
+				if (outcome === "throw") throw new Error(detail);
+				if (outcome === "removed") writeProxyOAuthSidecar({});
+				if (outcome === "replaced") writeProxyOAuthSidecar({ [id]: { ...old, access: "new-login", expires: Date.now() + 3600_000 } });
+				return { status: expectedStatus === "unusable" ? "refreshed" : expectedStatus, error: detail };
+			},
+		};
+		// Use the real OAuth adapter against a rejected grant, not just a host stub.
+		if (outcome === "terminal") delete t.ctx.modelRegistry.authStorage;
+		try {
+			await t.fire("session_start");
+			const slot = JSON.parse(readFileSync(MODELS, "utf8")).providers[id];
+			globalThis.fetch = (async (url: any) => {
+				if (outcome === "terminal" && new URL(String(url)).pathname.endsWith("/oauth/token")) {
+					attempts++;
+					return Response.json({ error: "invalid_grant", error_description: detail }, { status: 400 });
+				}
+				upstream++;
+				return Response.json({});
+			}) as typeof fetch;
+			const request = () => callProxy(slot.baseUrl, "/v1/messages", { authorization: `Bearer ${slot.apiKey}` });
+			const response = await request();
+			assert.equal(upstream, 0, "never send stale OAuth, a placeholder or a different login");
+			assert.equal(response.status, outcome === "terminal" ? 401 : 503);
+			const failure = readDebugLog().find(e => e.kind === "slot_proxy_refresh_failed" && e.slot === id);
+			assert.equal(failure?.status, expectedStatus);
+			if (outcome === "terminal") {
+				assert.match(response.body, /\/login anthropic-account-2/);
+				assert.ok(t.rec.notifies.some(message => message.includes(`/login ${id}`)));
+				assert.equal((await request()).status, 401);
+				assert.equal(attempts, 1, "a rejected grant is not retried before re-login");
+			}
+			const state = existsSync(STATE) ? readFileSync(STATE, "utf8") : "{}";
+			assert.equal(!!JSON.parse(state).invalidatedByProvider?.[id], outcome === "terminal");
+			await t.command("status");
+			const path = outcome === "unsupported" ? "unsupported" : outcome === "terminal" ? "proxy-sidecar-only" : "host";
+			assert.equal(readDebugLog().find(e => e.kind === "pi_contract_checked")?.forcedRefresh, path);
+			assert.ok(t.rec.notifies.at(-1)?.includes(`Forced OAuth refresh: ${path}`));
+			assert.equal([state, response.body, ...t.rec.notifies, readFileSync(DEBUG_LOG, "utf8")].join(" ").includes(detail), false);
+		} finally { globalThis.fetch = realFetch; await t.fire("session_shutdown"); rmSync(MODELS, { force: true }); }
+	});
+}
 
 function anthropicOAuthFixtureResponse(modelId: string, tool = true): string {
 	return [

@@ -73,6 +73,7 @@ import {
 	admitRequest,
 	dropOwnLoopbackPublications,
 	parseProxyPath,
+	needsChildFacingApiKey,
 	placeholderKeyFor,
 	preservedModelOverrides,
 	proxyFamilyFor,
@@ -3007,7 +3008,9 @@ function registerAnthropicSlot(
 	baseUrl = "https://api.anthropic.com",
 ) {
 	if (id === ANTHROPIC_BASE) return; // base provider: oauth + shaping registered in piMultiAccount()
-	const models = modelIds.map((m) => anthropicModelDef(m, id));
+	// Pi can retain a model's own URL over the provider default, including the
+	// model selected before session_start. Never send a proxy placeholder there.
+	const models = modelIds.map((m) => ({ ...anthropicModelDef(m, id), baseUrl }));
 	pi.registerProvider(id, {
 		name: `Claude Pro/Max (${id})`,
 		baseUrl,
@@ -4538,6 +4541,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		if (drift || why === "session_start") {
 			logEvent("pi_contract_checked", {
 				why,
+				forcedRefresh: forcedRefreshPath(ctx),
 				checked: verdicts.map((verdict) => verdict.file),
 				problems: verdicts.flatMap((verdict) => verdict.problems),
 				// Named on every logged check: after an upgrade these are the rows to re-verify by
@@ -4775,8 +4779,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		if (changed) persist();
 	}
 
-	function markInvalid(provider: string, reason: string) {
-		const entry = readAuthFile()[provider];
+	function markInvalid(provider: string, reason: string, entry = readAuthFile()[provider]) {
 		const tokenHash = entry ? (credentialHash(entry) ?? "") : "";
 		invalidatedByProvider.set(provider, {
 			tokenHash,
@@ -4809,10 +4812,29 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		| { status: "transient"; error: string }
 		| { status: "unsupported" };
 
+	function forcedRefreshPath(ctx: any) {
+		const registry = ctx?.modelRegistry;
+		if (typeof registry?.authStorage?.forceRefreshProvider === "function" ||
+			typeof registry?.authStorage?.modify === "function") return "host";
+		// The public registry facade does not expose Pi's credential store. A
+		// deliberately exposed but read-only store is not permission to bypass it.
+		return registry && !("authStorage" in registry) && !subagentChild && (config.childProxy || slotProxyCoordinator?.server?.listening)
+			? "proxy-sidecar-only" : "unsupported";
+	}
+
+	function servesPrivateSlot(provider: string): boolean {
+		if (!needsChildFacingApiKey(provider) || sessionClosed || subagentChild) return false;
+		const coordinator = slotProxyCoordinator;
+		if (coordinator?.server?.listening) {
+			return coordinator.handlerOwner === activationOwner && coordinator.routes.has(provider);
+		}
+		return !!slotProxyServer?.listening && slotProxyRoutes.has(provider);
+	}
+
 	/**
 	 * Pi normally refreshes OAuth only after the local expiry timestamp. Providers can revoke an
 	 * access token earlier, leaving Pi stuck on a token that looks locally valid. On that explicit
-	 * provider verdict, force one refresh immediately and persist it through Pi's AuthStorage.
+	 * provider verdict, force one refresh and persist it under the Pi-compatible auth lock.
 	 */
 	const forcedRefreshes = new Map<string, Promise<ForcedRefreshResult>>();
 	async function forceRefreshProvider(ctx: any, provider: string): Promise<ForcedRefreshResult> {
@@ -4846,7 +4868,10 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		// A writable file or a set() method is NOT a refresh transaction. Token-rotating
 		// exchanges must read, refresh and persist under one cross-process lock. Never
 		// spend the token first and fall back to a blind captured-credential write (#90).
-		if (typeof authStorage?.modify !== "function") {
+		const path = forcedRefreshPath(ctx);
+		const sidecarOnly = path === "proxy-sidecar-only";
+		if (path === "unsupported" || (sidecarOnly && (!servesPrivateSlot(provider) ||
+			!isChildFacingPlaceholderForSlot(readAuthFileRaw()[provider], provider)))) {
 			return { status: "unsupported" };
 		}
 
@@ -4858,7 +4883,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			const signal = AbortSignal.timeout(30_000);
 			// Fail closed if the host declines its credential transaction at all.
 			// This read-only admission releases before our common-file lease is acquired.
-			await authStorage.modify(provider, () => undefined, { signal });
+			if (!sidecarOnly) await authStorage.modify(provider, () => undefined, { signal });
 			let transactionSignal = signal;
 			let shadowedCredential: AuthEntry | undefined;
 			// The host callback API cannot fence a sidecar write before its own
@@ -4867,6 +4892,12 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			const guardedStorage = {
 				modify: async (_provider: string, update: (stored: AuthEntry | undefined) => Promise<AuthEntry | undefined>) => {
 					await mutateProxyAuthAsync(AUTH_PATH, PROXY_OAUTH_PATH, async (auth, sidecar, ownedSignal) => {
+						// A public host auth lookup can only resolve the placeholder. The
+						// proxy owns the private OAuth blob, not the active login in auth.json.
+						if (sidecarOnly && (!servesPrivateSlot(provider) ||
+							!isChildFacingPlaceholderForSlot(auth[provider], provider) || sidecar[provider]?.type !== "oauth")) {
+							throw new Error("Proxy OAuth publication changed before refresh");
+						}
 						transactionSignal = ownedSignal;
 						const next = await update(auth[provider] as AuthEntry | undefined);
 						return {
@@ -4874,7 +4905,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 							sidecar: shadowedCredential ? { ...sidecar, [provider]: shadowedCredential } : sidecar,
 							changed: next !== undefined || shadowedCredential !== undefined,
 						};
-					}, "shadow", { signal });
+					}, sidecarOnly ? "sidecar" : "shadow", { signal });
 				},
 			};
 			const refreshed = await refreshAndPersistWithStorageLock({
@@ -4905,7 +4936,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			// A different credential ADOPTED under the lock is a legitimate newer login,
 			// not an identity violation by the exchange. Never fall through to set()/file writes.
 			if (
-				ownsSharedChildPublication() &&
+				!sidecarOnly && ownsSharedChildPublication() &&
 				needsAuthShadow(provider) &&
 				(isCursorProviderId(provider) || slotProxyPort !== undefined)
 			) {
@@ -4916,9 +4947,11 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			return { status: "refreshed" };
 		} catch (error) {
 			const text = error instanceof Error ? error.message : String(error);
+			// A refresh failure can include a private HTTP body. Other callers of
+			// this shared operation may persist their reason in rotation state.
 			return patternMatch(text, TERMINAL_REFRESH_ERROR_PATTERNS)
-				? { status: "terminal", error: text }
-				: { status: "transient", error: text };
+				? { status: "terminal", error: sidecarOnly ? "OAuth grant rejected" : text }
+				: { status: "transient", error: sidecarOnly ? "Proxy refresh unavailable" : text };
 		}
 	}
 
@@ -10829,6 +10862,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		const invalids = [...invalidatedByProvider.entries()].map(
 			([p, r]) => `${p} (${r.reason.slice(0, 40)})`,
 		);
+		const refreshPath = forcedRefreshPath(ctx);
 		ctx.ui.notify(
 			[
 				`pi-multi-account v${VERSION}: ${config.enabled ? "enabled" : "disabled"}${config.autoDiscover ? " · auto-discover ON" : " · auto-discover OFF"}`,
@@ -10854,6 +10888,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 				`Retry backoffs (not provider reset times): ${cooldowns.length ? cooldowns.join(", ") : "none"}`,
 				`Next availability check: ${nextRecoveryStatus(ctx)}`,
 				`Invalidated (need re-login): ${invalids.length ? invalids.join(", ") : "none"}`,
+				`Forced OAuth refresh: ${refreshPath}${refreshPath === "proxy-sidecar-only" ? " (no host transaction; only active numbered OAuth proxy slots)" : ""}`,
 				`Continuation: immediate ${config.autoContinue ? "ON" : "OFF"} · after all-account quota recovery ${config.resumeAfterAllAccountsRecover ? "ON" : "OFF"}`,
 				`Pending auto-resume: ${hasPendingResume() ? `yes (${pendingResume?.mode ?? "unknown"}; reason: ${pendingResume?.reason ?? "unknown"})` : "none"}`,
 				`Queued user messages: ${queuedUserInputs.length}`,
@@ -11954,7 +11989,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		const raw = readAuthFileRaw()[id];
 		if (raw?.type === "api_key" && !isChildFacingPlaceholderForSlot(raw, id)) return "https://api.anthropic.com";
 		if (typeof slotProxyPort === "number") return publishedRouteFor(slotProxyPort, id);
-		if (isChildFacingPlaceholderForSlot(raw, id)) return publishedRouteFor(SLOT_PROXY_PORT, id);
+		if (config.childProxy || isChildFacingPlaceholderForSlot(raw, id)) return publishedRouteFor(SLOT_PROXY_PORT, id);
 		return "https://api.anthropic.com";
 	}
 
@@ -12003,26 +12038,45 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		catch { logEvent("auth_publication_deferred", { operation: "shadow" }); }
 	}
 
-	/** The credential to send upstream, refreshed first when the stored one has expired. */
-	async function credentialForProxy(slotId: string): Promise<AuthEntry | undefined> {
-		let entry = readAuthFile()[slotId];
-		if (!entry) return undefined;
-		if (entry.type !== "oauth" || typeof entry.access !== "string") return entry;
+	/** Resolve the actual upstream credential, never the child-facing placeholder. */
+	async function credentialForProxy(slotId: string): Promise<
+		{ ok: true; credential: AuthEntry | undefined } | { ok: false; status: number; message: string }
+	> {
+		const entry = readAuthFile()[slotId];
+		if (isChildFacingPlaceholderForSlot(entry, slotId)) return { ok: true, credential: undefined };
+		if (entry?.type !== "oauth" || !entry.access) return { ok: true, credential: entry };
+		const denied = { ok: false as const, status: 401, message: `OAuth authorization rejected. Run /login ${slotId}` };
+		if (invalidatedByProvider.get(slotId)?.tokenHash === credentialHash(entry)) return denied;
 		const expiry = oauthExpiryMs(entry);
-		// A minute of slack: a token that expires mid-flight fails the child's whole request, and
-		// refreshing one turn early costs nothing.
-		if (expiry !== undefined && expiry - 60_000 <= Date.now()) {
-			try {
-				await forceRefreshProvider(slotProxyContext, slotId);
-				entry = readAuthFile()[slotId] ?? entry;
-			} catch (error) {
-				logEvent("slot_proxy_refresh_failed", {
-					slot: slotId,
-					reason: error instanceof Error ? error.message : String(error),
-				});
-			}
+		if (expiry === undefined || expiry - 60_000 > Date.now()) return { ok: true, credential: entry };
+
+		// A successful callback is not evidence that the token reached storage. Re-read
+		// after the exchange; a deleted slot must not fall back to the captured token.
+		let status: ForcedRefreshResult["status"] | "unusable" = "transient";
+		try {
+			const result = await forceRefreshProvider(slotProxyContext, slotId);
+			if (result.status === "refreshed" || result.status === "unsupported" || result.status === "terminal") status = result.status;
+		} catch { /* Treat an unclassified host failure as temporary. */ }
+		const current = readAuthFile()[slotId];
+		const usable = current?.type === "oauth" && !!current.access && (oauthExpiryMs(current) ?? Infinity) > Date.now();
+		if (status === "refreshed") {
+			if (usable) return { ok: true, credential: current };
+			status = "unusable";
 		}
-		return entry;
+		// A provider error can include the entire exchange body. Keep only its verdict.
+		logEvent("slot_proxy_refresh_failed", { slot: slotId, status });
+		if (current?.type === "oauth" && !oauthCredentialChanged(entry, current)) {
+			if (status === "terminal") {
+				if (!sessionClosed && !subagentChild && invalidatedByProvider.get(slotId)?.tokenHash !== credentialHash(entry)) {
+					markInvalid(slotId, denied.message, entry);
+					slotProxyContext?.ui?.notify?.(denied.message, "warning");
+				}
+				return denied;
+			}
+			// The one-minute safety margin is not the actual expiry time.
+			if (usable) return { ok: true, credential: current };
+		}
+		return { ok: false, status: 503, message: `OAuth refresh ${status} for ${slotId}; request not forwarded` };
 	}
 
 	async function readRequestBody(req: any): Promise<Buffer> {
@@ -12060,12 +12114,17 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			res.end(JSON.stringify({ error: { message: verdict.message } }));
 			return;
 		}
-		const credential = await credentialForProxy(verdict.route.slotId);
+		const resolved = await credentialForProxy(verdict.route.slotId);
+		if (!resolved.ok) {
+			res.writeHead(resolved.status, { "content-type": "application/json" });
+			res.end(JSON.stringify({ error: { message: resolved.message } }));
+			return;
+		}
 		const shaped = shapeUpstreamRequest({
 			route: verdict.route,
 			rest: verdict.rest ?? "/",
 			headers: req.headers ?? {},
-			credential,
+			credential: resolved.credential,
 		});
 		if (!shaped.ok) {
 			logEvent("slot_proxy_no_credential", {
