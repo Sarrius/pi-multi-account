@@ -11,6 +11,7 @@ export interface RecoveryArchiveDescriptor {
 	sourceHash: string;
 }
 export const RECOVERY_DETAIL = "multiAccountRecovery";
+export const RECOVERY_VIEW = "multi-account-recovery-view";
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const fileHash = (session: RecoveryProjectionSession) => hash(session.getSessionFile?.() ?? null);
 function metadata(source: RecoveryArchive) {
@@ -27,7 +28,7 @@ function valid(value: unknown): value is RecoveryArchiveDescriptor {
 		d.archiveId === hash({ version: d.version, sessionId: d.sessionId, fileHash: d.fileHash, leafId: d.leafId, sourceHash: d.sourceHash });
 }
 /** Native journal references, not a duplicate transcript database. A descriptor
- * is only discoverable after a compaction referencing it is on the active branch.
+ * is only discoverable after a compaction or request-view reference is on the active branch.
  * Restoring never resumes work and never reads another branch or raw private data.
  */
 export function createRecoveryArchives(getSession: () => RecoveryProjectionSession) {
@@ -45,8 +46,8 @@ export function createRecoveryArchives(getSession: () => RecoveryProjectionSessi
 		const session = getSession(), branch = session.getBranch();
 		const found: RecoveryArchiveDescriptor[] = [];
 		for (const entry of branch) {
-			if (entry.type !== "compaction") continue;
-			const d = (entry as unknown as { details?: Record<string, unknown> }).details?.[RECOVERY_DETAIL];
+			const d = entry.type === "custom" && entry.customType === RECOVERY_VIEW ? entry.data :
+				entry.type === "compaction" ? (entry.details as Record<string, unknown> | undefined)?.[RECOVERY_DETAIL] : undefined;
 			if (valid(d) && d.sessionId === session.getSessionId() && d.fileHash === fileHash(session) &&
 				branch.slice(0, branch.indexOf(entry)).some(e => e.id === d.leafId) && !found.some(x => x.archiveId === d.archiveId)) found.push(d);
 		}
@@ -78,6 +79,25 @@ export function createRecoveryArchives(getSession: () => RecoveryProjectionSessi
 			provisional.add(descriptor.archiveId);
 			cache.set(descriptor.archiveId, source); trimCache();
 			return { source, descriptor };
+		},
+		// Reuse a branch-local reference while it covers every requested entry.
+		// Do not emit a stub until the native journal can actually resolve it.
+		cover(ids: readonly string[], append: (descriptor: RecoveryArchiveDescriptor) => void) {
+			const covers = (source: RecoveryArchive) => {
+				const available = new Set(metadata(source).map(item => item.id));
+				return ids.every(id => available.has(id));
+			};
+			const latest = descriptors()[0];
+			if (latest) {
+				try { if (covers(open(latest.archiveId).source)) return latest.archiveId; }
+				catch { /* A later edit revokes that archive. Capture only today's projection. */ }
+			}
+			const { source, descriptor } = this.capture();
+			try {
+				if (!ids.length || !covers(source)) throw new Error("recovery_archive:unavailable");
+				append(descriptor);
+				return open(descriptor.archiveId).descriptor.archiveId;
+			} catch (error) { this.discard(descriptor.archiveId); throw error; }
 		},
 		list(cursor = 0) {
 			const all = descriptors();

@@ -27,8 +27,10 @@ import { createPayloadStream, PAYLOAD_ADMISSION } from "./provider-payload-strea
 import { completeCommandArguments } from "./command-completions.ts";
 import { recoveryProjectionSupported } from "./recovery-session.ts";
 import { createRecoveryArchives, RECOVERY_DETAIL } from "./recovery-archive.ts";
-import { recoveryTools, RECOVERY_TOOL_NAMES } from "./recovery-tools.ts";
-import { prepareNativeRecovery, recoveryBudget, guardRecoveryCommit, RecoveryRetryGate, recoveryOutputTokenLimit } from "./recovery-compaction.ts";
+import { recoveryTools } from "./recovery-tools.ts";
+import { prepareNativeRecovery, preparationBudget, guardRecoveryCommit, RecoveryRetryGate, recoveryOutputTokenLimit } from "./recovery-compaction.ts";
+import { createDestinationHandoff } from "./recovery-handoff.ts";
+import { copyForDestination } from "./recovery-window.ts";
 import { recoveryProviderAPI, hasRecoveryAdmission, type RecoveryProviderCoverage } from "./recovery-provider.ts";
 import { mutateProxyAuth, mutateProxyAuthAsync } from "./auth-file-transaction.ts";
 import { registerGoogleConnection } from "./google-connect.ts";
@@ -3826,7 +3828,6 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 	const sessionInstanceId = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
 	let config = loadConfig();
 	let recoveryContext: any;
-	let recoveryTarget: string | undefined;
 	let recoveryController: AbortController | undefined;
 	let recoveryProvisional: string | undefined;
 	const recoveryRetryGate = new RecoveryRetryGate();
@@ -3838,23 +3839,11 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 	});
 	const recoveryEnabled = (ctx: any) => config.recoverLargeContext && recoveryProjectionSupported &&
 		typeof ctx?.sessionManager?.buildSessionProjection === "function";
-	const activateRecoveryTools = () => {
-		if (typeof pi.getActiveTools === "function" && typeof pi.setActiveTools === "function")
-			pi.setActiveTools([...new Set([...pi.getActiveTools(), ...RECOVERY_TOOL_NAMES])]);
-	};
-	const rejectOversizedRecoveryPayload = (payload: unknown, model: any, options: any) => {
-		if (!automaticFailoverEnabled() || (options?.sessionId && options.sessionId !== recoveryContext?.sessionManager?.getSessionId())) return;
-		options?.signal?.throwIfAborted();
-		if (!recoveryEnabled(recoveryContext) || `${model?.provider}/${model?.id}` !== recoveryTarget) return;
-		const limit = recoveryBudget(model).inputBytes;
-		if (Buffer.byteLength(JSON.stringify(payload)) > limit) {
-			// Recognized by the native overflow lifecycle: no second scheduler or
-			// synthetic user task. The native host owns compact-and-retry once.
-			throw new Error("maximum context length exceeded: multi-account destination admission rejected the oversized payload before dispatch");
-		}
-	};
+	const handoff = createDestinationHandoff(pi, archives, (ctx, model) => automaticFailoverEnabled() && recoveryEnabled(ctx) &&
+		!!model?.provider && !isFailoverExempt(model.provider) && !isCursorProviderId(model.provider) &&
+		hasRecoveryAdmission(ctx.modelRegistry, model, recoveryProviders), () => chainEpoch);
 	if (recoveryProjectionSupported) {
-		pi = recoveryProviderAPI(pi, rejectOversizedRecoveryPayload, recoveryProviders);
+		pi = recoveryProviderAPI(pi, handoff.bind, recoveryProviders);
 		if (typeof pi.registerTool === "function") for (const tool of recoveryTools(ctx => {
 			recoveryContext = ctx;
 			return archives;
@@ -4197,6 +4186,8 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 	const credentialIdentities = new Map<string, string>();
 
 	let currentPromptSwitch: SwitchRecord | undefined;
+	let settleSwitch: { record: SwitchRecord; epoch: number; deferredThreshold?: boolean } | undefined;
+	const HANDOFF_MESSAGE = "multi-account:handoff";
 	// Number of auto-continuations issued for the CURRENT task. Crucially this is NOT
 	// reset by the self-triggered re-prompts failover issues (only by a genuine new user
 	// prompt — see before_agent_start), so config.maxAutoContinuesPerPrompt actually bounds
@@ -7157,12 +7148,10 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			if (!options.manual && unmanagedLimitBackoffs.get(fallback.provider)?.refusedThisTask) continue;
 			if (failedProviders.has(fallback.provider)) continue;
 			const to = ref(fallback.provider, fallback.id);
-			const needsRecoveryAdmission = !options.manual && recoveryEnabled(ctx) && (!Number.isFinite(sourceWindow) || !Number.isFinite(fallback.contextWindow) || fallback.contextWindow < sourceWindow || !!recoveryTarget);
+			const needsRecoveryAdmission = !options.manual && recoveryEnabled(ctx) && (!Number.isFinite(sourceWindow) || !Number.isFinite(fallback.contextWindow) || fallback.contextWindow < sourceWindow || handoff.pending());
 			if (needsRecoveryAdmission) {
 				try {
-					recoveryBudget(fallback);
-					if (isCursorProviderId(fallback.provider)) throw new Error("opaque_destination");
-					if (!hasRecoveryAdmission(ctx.modelRegistry, fallback, recoveryProviders)) throw new Error("missing_owned_admission");
+					if (!handoff.supports(ctx, fallback)) throw new Error("unsupported_destination");
 				} catch {
 					logEvent("source_recovery_route_unsupported", { provider: fallback.provider });
 					continue;
@@ -7229,9 +7218,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			}
 			restoreDesiredThinking(ctx);
 			recoveryContext = ctx;
-			if (recoveryEnabled(ctx) && (recoveryTarget || !Number.isFinite(sourceWindow) || fallback.contextWindow < sourceWindow)) {
-				recoveryTarget = `${fallback.provider}/${fallback.id}`;
-			}
+			handoff.begin(ctx, fallback);
 			applyOnlyActiveFilter(ctx, fallback.provider);
 			setLastProbe(fallback.provider);
 			if (options.armContinuation !== false) {
@@ -8081,29 +8068,30 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		const abort = () => controller.abort();
 		event.signal?.addEventListener?.("abort", abort, { once: true });
 		if (event.signal?.aborted) abort();
-		const current = () => !sessionClosed && !controller.signal.aborted && chainEpoch === epoch;
+		const destination = ctx.model;
+		const current = () => !sessionClosed && !controller.signal.aborted && !event.signal?.aborted && chainEpoch === epoch &&
+			ctx.model?.provider === destination.provider && ctx.model?.id === destination.id && ctx.model?.api === destination.api;
 		try {
-			activateRecoveryTools();
-			const active = new Set(pi.getActiveTools?.() ?? []);
-			const tools = (pi.getAllTools?.() ?? []).filter((tool: any) => active.has(tool.name));
-			const protectedBytes = Buffer.byteLength(ctx.getSystemPrompt?.() ?? "") + Buffer.byteLength(JSON.stringify(tools));
+			handoff.activateTools();
+			const { protectedText, reserveTokens } = handoff.settings(ctx);
 			const thinking = pi.getThinkingLevel?.();
 			compactionObservation?.phase(`${model.provider}/${model.id}`, config.compactionWatchdogMs);
 			ctx.ui?.notify?.("Preparing a smaller working context in bounded pieces; original public history will remain searchable.", "info");
 			const result = await prepareNativeRecovery({ archives, getSession: () => recoveryContext.sessionManager,
 				isCurrent: current, signal: controller.signal, model, timeoutMs: config.compactionWatchdogMs,
-				customInstructions: event.customInstructions, protectedBytes,
+				customInstructions: event.customInstructions, destination, protectedText, reserveTokens,
 				generate: async (request, signal) => {
 					const admit = (payload: unknown, actualModel: any = model) => {
 						signal.throwIfAborted();
 						if (!current()) throw new Error("recovery:stale");
-						if (Buffer.byteLength(JSON.stringify(payload)) > recoveryBudget(actualModel).inputBytes)
+						if (Buffer.byteLength(JSON.stringify(payload)) > preparationBudget(actualModel).inputBytes)
 							throw new Error("recovery:serialized_request_budget");
 					};
 					const message = await ctx.modelRegistry.streamSimple(model, request, {
 						signal, maxTokens: recoveryOutputTokenLimit(model),
 						...(thinking ? { reasoning: thinking } : {}),
-						sessionId: ctx.sessionManager.getSessionId(), onPayload: admit, [PAYLOAD_ADMISSION]: admit,
+						sessionId: `${ctx.sessionManager.getSessionId()}:ma-recovery`, disableContinuation: true,
+						onPayload: admit, [PAYLOAD_ADMISSION]: admit,
 					}).result();
 					if (message.stopReason === "error") throw new Error(message.errorMessage || "recovery:generation_error");
 					return { text: (message.content ?? []).filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n"),
@@ -8424,11 +8412,19 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			// current turn settles instead of being rejected; the host ignores it when not streaming.
 			// `sendUserMessage` is async on the host: a rejected promise would otherwise escape this
 			// synchronous try/catch as an unhandled rejection AND still report success here.
-			await Promise.resolve(
-				pi.sendUserMessage(prompt, {
-					deliverAs: "followUp",
-				}),
-			);
+			// A native threshold checkpoint can replace the failed assistant tail
+			// before continue(). In that case Pi polls steering BEFORE the next
+			// request but drains a follow-up only AFTER a second answer. At this
+			// settled error boundary there is no tool or owner queue to interrupt.
+			// Preserve the synthetic origin instead of manufacturing a user record.
+			const transition = handoff.active(ctx) && !toolInFlight && typeof pi.sendMessage === "function";
+			// A queued custom message bypasses before_agent_start. When sent
+			// while idle, the host can identify it by type instead of a sticky flag.
+			if (transition) expectingInjectedContinuation = false;
+			await Promise.resolve(transition
+				? pi.sendMessage({ customType: HANDOFF_MESSAGE, content: prompt, display: true },
+					{ deliverAs: "steer", triggerTurn: true })
+				: pi.sendUserMessage(prompt, { deliverAs: "followUp" }));
 			logEvent("continuation_injected", {
 				session: sessionInstanceId,
 				from: source?.from,
@@ -8641,6 +8637,12 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 				);
 			}
 			return false;
+		}
+		// Pi will drain the owner's queued direction after the failed turn.
+		// A second wake here would start a stale task after that direction.
+		if (handoff.active(ctx) && ctx.hasPendingMessages?.()) {
+			currentPromptSwitch = undefined;
+			return true;
 		}
 		const resumed = await resumeWithExistingContext(ctx, {
 			from: dispatchSwitch.from,
@@ -10791,7 +10793,11 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		}
 		if (command === "enable" || command === "disable") {
 			config = { ...config, enabled: command === "enable" };
-			if (!config.enabled) clearPendingContinuation();
+			if (!config.enabled) {
+				clearPendingContinuation();
+				recoveryController?.abort();
+				handoff.reset();
+			} else restoreHandoff(ctx);
 			ctx.ui.notify(
 				`pi-multi-account: failover ${config.enabled ? "enabled" : "disabled"} for this Pi process`,
 				"info",
@@ -11004,18 +11010,26 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 	// `user` record is what lets the account we failed over TO see where the previous one
 	// actually stopped, instead of being told "don't repeat completed work" with no record
 	// of that work. See preserveInterruptedTurns() for the full rationale.
-	safeOn("context", (event: any) => {
-		if (!automaticFailoverEnabled() || !config.preserveInterruptedContext) return undefined;
+	safeOn("context", (event: any, ctx: any) => {
+		if (!automaticFailoverEnabled()) return undefined;
 		const messages = event?.messages;
 		if (!Array.isArray(messages) || messages.length === 0) return undefined;
-		const preserved = preserveInterruptedTurns(messages);
-		if (preserved === messages) return undefined;
-		const rescued = messages.length - preserved.length;
-		logEvent("interrupted_context_preserved", {
-			messages: messages.length,
-			folded: rescued,
+		// Remove foreign replay data before an interrupted assistant can become
+		// a handoff record. The SDK must estimate this request, not the old one.
+		const foreign = handoff.managed(ctx) && messages.some(m => m?.role === "assistant" &&
+			(m.provider !== ctx.model.provider || m.model !== ctx.model.id || m.api !== ctx.model.api));
+		const visible = foreign ? copyForDestination(messages, ctx.model, false) : messages;
+		const preserved = config.preserveInterruptedContext ? preserveInterruptedTurns(visible) : visible;
+		if (preserved !== visible) logEvent("interrupted_context_preserved", {
+			messages: messages.length, folded: messages.length - preserved.length,
 		});
-		return { messages: preserved };
+		return preserved === messages ? undefined : { messages: preserved };
+	});
+
+	if (recoveryProjectionSupported) safeOn("context_with_system", (event, ctx) => {
+		if (!handoff.active(ctx)) return;
+		recoveryContext = ctx;
+		return handoff.project(event.messages, ctx);
 	});
 
 	// ---- mid-run context guard --------------------------------------------
@@ -11107,6 +11121,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 
 	safeOn("context", (event: any, ctx: any) => {
 		if (!contextGuardActive()) return undefined;
+		if (handoff.active(ctx)) return; // do not overwrite evidence-backed excerpts with generic stubs
 		contextGuardHookSeen = true; // proof the host still calls us before each request
 		if (typeof ctx?.compact !== "function")
 			contextGuardWarn(
@@ -11206,9 +11221,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 	// guard's accounting for the rest of the session.
 	safeOn("message_end", (event: any, ctx: any) => {
 		if (Number.isFinite(ctx.model?.contextWindow)) recoverySourceWindows.set(`${ctx.model.provider}/${ctx.model.id}`, ctx.model.contextWindow);
-		const recovered = event.message;
-		if (recovered?.role === "assistant" && recovered.stopReason !== "error" && recovered.stopReason !== "aborted" &&
-			`${recovered.provider}/${recovered.model}` === recoveryTarget) recoveryTarget = undefined;
+		handoff.settle(event.message);
 		if (!contextGuardActive()) return undefined;
 		const usage = event?.message?.usage;
 		if (usage) contextGuardLlmCalls++;
@@ -11727,8 +11740,10 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		// Only automatic compactions. A manual /compact (or the context guard's own request at a
 		// settled boundary) is a deliberate pause, not an interruption to paper over.
 		if (event?.reason !== "threshold" && event?.reason !== "overflow") return undefined;
-		// Pi is already retrying this turn by itself; a second queued message would double up.
-		if (event?.willRetry) return undefined;
+		// A transition checkpoint can run inside Pi's pre-prompt or pre-tool
+		// threshold check. That request is still going to run even though Pi
+		// reports willRetry=false. Never inject a second task behind it.
+		if (event?.willRetry || (handoff.active(ctx) && event.compactionEntry?.details?.[RECOVERY_DETAIL])) return undefined;
 		// The run loop must still be live: that is what makes `hasQueuedMessages()` be consulted
 		// and the follow-up queue be drained. When the session is idle the same call would instead
 		// append a stray message that nothing ever delivers.
@@ -12638,12 +12653,12 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		recoveryController?.abort();
 		archives.close();
 		recoveryRetryGate.clear();
-		recoveryTarget = undefined;
+		handoff.reset();
 		recoveryProvisional = undefined;
 		recoveryController = undefined;
 		recoverySourceWindows.clear();
 		recoveryContext = ctx;
-		if (recoveryEnabled(ctx) && archives.list().items.length) activateRecoveryTools();
+
 		const startEpoch = ++chainEpoch;
 		sessionClosed = false;
 		unmanagedLimitBackoffs.clear();
@@ -12829,8 +12844,18 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			await avoidAccidentalDirectApi(ctx);
 		}
 		if (sessionClosed || chainEpoch !== startEpoch) return;
+		restoreHandoff(ctx);
 		startUsageStatusTimer(ctx);
 	});
+
+	function restoreHandoff(ctx: any) {
+		handoff.reset();
+		if (!automaticFailoverEnabled() || !recoveryEnabled(ctx)) return;
+		recoveryContext = ctx;
+		if (archives.list().items.length) handoff.activateTools();
+		handoff.restore(ctx);
+	}
+	safeOn("session_tree", (_event, ctx) => restoreHandoff(ctx));
 
 	// CRITICAL: when the current session ends — for ANY reason (quit, reload, or replacement
 	// by a new/resumed/forked session) — the extension's background activity must end with it.
@@ -12839,7 +12864,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		recoveryController?.abort();
 		archives.close();
 		recoveryRetryGate.clear();
-		recoveryTarget = undefined;
+		handoff.reset();
 		finishCompactionObservation("shutdown");
 		clearRejectedCompactionWake();
 		chainEpoch++;
@@ -12881,10 +12906,19 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 	// undefined onto a spent account, because Pi's default has no timeout of its own.
 	safeOn("session_before_compact", async (event: any, ctx: any) => {
 		if (!automaticFailoverEnabled() || isFailoverExempt(ctx.model?.provider)) return undefined;
+		recoveryContext = ctx;
+		// Do not replace the failed assistant tail while Pi still needs it to
+		// drain queued user input. The actual request is always admitted again.
+		if (event?.reason === "threshold" && handoff.active(ctx) && ctx.hasPendingMessages?.())
+			return { cancel: true, reason: "include queued input before destination admission" };
+		if (event?.reason === "threshold" && handoff.canDeferThreshold(ctx)) {
+			// Pi reports our own intentional deferral as a cancelled compaction too.
+			if (settleSwitch) settleSwitch.deferredThreshold = true;
+			return { cancel: true, reason: "destination request fits without replacing the canonical history" };
+		}
 		beginCompactionObservation(event, ctx);
 		if (event?.reason === "overflow") lastContextOverflowAt = Date.now();
-		recoveryContext = ctx;
-		if (recoveryEnabled(ctx) && (recoveryTarget || event?.reason === "overflow" || !isCurrentModelReady(ctx))) {
+		if (recoveryEnabled(ctx) && (handoff.active(ctx) || event?.reason === "overflow" || !isCurrentModelReady(ctx))) {
 			const recovered = await runSourceRecovery(event, ctx);
 			if (recovered !== undefined) return recovered;
 		}
@@ -12934,6 +12968,9 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 	// never emitted to extensions, so subscribing to that name made unit tests green while live
 	// cancellations bypassed this recovery path entirely.
 	safeOn("session_compact_failed", (event: any, ctx: any) => {
+		// Escape or a failed preparation must not turn into a second attempt
+		// through the still-pending failover at agent_before_settle.
+		if (event.reason !== "threshold" || !settleSwitch?.deferredThreshold) settleSwitch = undefined;
 		recoveryController?.abort();
 		recoveryController = undefined;
 		if (recoveryProvisional) { archives.discard(recoveryProvisional); recoveryProvisional = undefined; }
@@ -13027,7 +13064,13 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		// The host's ordinary `prompt()` path has no streamingBehavior in that race and would throw
 		// "Agent is already processing" (or abort the active turn). Re-enter through the explicit
 		// follow-up queue so the user's newer intent is serialized rather than competing with it.
-		if (!ctx.isIdle()) {
+		// Some hosts count this prompt's own input preparation as streaming.
+		// With a public signal slot but no running agent or explicit queue mode,
+		// let the original prompt own preflight and the awaited print-mode run.
+		const competingTurn = () => !ctx.isIdle() && (
+			(event as any).streamingBehavior != null || !("signal" in ctx) || ctx.signal != null
+		);
+		if (competingTurn()) {
 			// Steer, follow-up and the queued copy below all reach the provider later without
 			// passing this gate again. Decide now.
 			const wait = unmanagedWaitBlock(ctx);
@@ -13050,7 +13093,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		) {
 			// Readiness preflight awaits auth/catalog work. The session may have become busy while it
 			// was awaiting; re-check before allowing the original prompt to enter the host run.
-			if (!ctx.isIdle()) {
+			if (competingTurn()) {
 				if (typeof pi.sendUserMessage === "function") {
 					await pi.sendUserMessage(queuedInputContent({ text, images: (event as any).images }), {
 						deliverAs: "followUp",
@@ -13132,7 +13175,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 	// genuine prompt resets the per-task auto-continue counter and cancels any pending
 	// resurrection — this is what stops maxAutoContinuesPerPrompt from resetting every
 	// iteration (the bug that let the failover loop run forever).
-	safeOn("before_agent_start", async (_event, ctx) => {
+	safeOn("before_agent_start", async (event, ctx) => {
 		// The child shares the persisted recovery file with its parent. It must not only avoid
 		// switching models here; it must avoid clearing the parent's pending wake when its own
 		// explicitly selected turn starts.
@@ -13140,7 +13183,8 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		// Our own injected continuation (recovery fallback) must NOT be mistaken for a genuine
 		// new user prompt — otherwise it resets the auto-continue counter every iteration and the
 		// recovery loop becomes unbounded. Preserve the chain in that case.
-		if (expectingInjectedContinuation) {
+		const delayedHandoff = event?.messageType === "custom" && event.message?.customType === HANDOFF_MESSAGE && handoff.active(ctx);
+		if (expectingInjectedContinuation || delayedHandoff) {
 			expectingInjectedContinuation = false;
 			continuationDispatchedForAgentTurn = true; // this turn IS the continuation
 			await ensureReadyModel(
@@ -13157,8 +13201,11 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		);
 	});
 
+	if (recoveryProjectionSupported) safeOn("before_agent_start", (event, ctx) => handoff.beforePrompt(ctx, event));
+
 	safeOn("agent_start", async (_event, ctx) => {
 		noteResumeProgress(); // a resumed turn actually started → it is making progress
+		settleSwitch = undefined; // A natural retry or owner input won the boundary.
 		currentPromptSwitch = undefined;
 		automaticModelTarget = undefined;
 		responseCooldownHints.clear();
@@ -13231,6 +13278,9 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 	safeOn("model_select", (event, ctx) => {
 		const model = (event as any).model;
 		if (!model?.provider || !model?.id || subagentChild) return;
+		recoveryContext = ctx;
+		if ((event as any).source === "restore") restoreHandoff(ctx);
+		else handoff.begin(ctx, model);
 		// Only legacy Pi <=0.84.2 auto-persists a user-driven switch. On newer hosts this is an
 		// intentionally session-scoped selection and must not be diagnosed as settings drift.
 		pendingSettingsCheck = piAutoPersistsSelectedModel(PI_HOST_VERSION);
@@ -13717,6 +13767,22 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			if (!currentPromptSwitch) return;
 		}
 		if (!config.enabled || !config.autoContinue || userAbortedChain) return;
+		// Interactive Pi holds typing in its own queue until compaction_end,
+		// AFTER agent_end. A steer enqueued now would run ahead of that input.
+		// Leave the switch revocable until Pi has checked compaction and retries.
+		if (currentPromptSwitch && handoff.active(ctx) && !toolInFlight && !ctx.isIdle()) {
+			settleSwitch = { record: currentPromptSwitch, epoch: chainEpoch };
+			return;
+		}
+		await maybeDispatchContinuation(ctx);
+	});
+
+	if (recoveryProjectionSupported) safeOn("agent_before_settle", async (event, ctx) => {
+		const pending = settleSwitch;
+		settleSwitch = undefined;
+		if (!pending || pending.record !== currentPromptSwitch || pending.epoch !== chainEpoch ||
+			sessionClosed || event.outcome !== "error" || event.continue || !handoff.active(ctx) ||
+			pending.record.to !== ref(ctx.model.provider, ctx.model.id)) return;
 		await maybeDispatchContinuation(ctx);
 	});
 

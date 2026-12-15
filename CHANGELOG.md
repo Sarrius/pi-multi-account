@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Switching from a large context to a smaller model.** Automatic failover, manual switches and session restore now size the request for the destination instead of charging its system prompt and tools against a summary batch's byte limit. Older successful tool results can use reversible excerpts with searchable originals. Stale usage no longer consumes the destination's output allowance, and a transition checkpoint does not queue a second answer behind Pi's own continuation. On hosts that reserve input during preflight, the original print-mode prompt stays attached to its run.
 - **Pi 1.7 / 1.8 host compatibility in Antigravity streams.** Adapt to `@earendil-works/pi-ai` 1.7+ passing `Model` (instead of `model.id`) to `supportsGoogleStrictToolSampling` and returning `"xhigh"` from `resolveGoogleThinkingLevel` (clamping token-budget models to `"high"`), while preserving compatibility with Pi 0.85.1–1.6.0. Added Pi `1.7.0` and `1.8.0` to the CI host-compatibility matrix and grouped `@earendil-works/*` in Dependabot so SDK packages update together.
 
 ## [1.29.0] — 2026-11-24

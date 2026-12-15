@@ -18,7 +18,7 @@ test("owned final admission follows async replacement AND provider shaping; reje
 		const body = await options.onPayload({ seed: true }, model); dispatched++; return body;
 	} }) };
 	const shaped = createPayloadStream(payload => ({ ...payload, providerAdded: "x".repeat(200) }), () => transport);
-	const pi = recoveryProviderAPI(f.pi, payload => { if (Buffer.byteLength(JSON.stringify(payload)) > 150) throw new Error("admission"); }, f.coverage);
+	const pi = recoveryProviderAPI(f.pi, () => payload => { if (Buffer.byteLength(JSON.stringify(payload)) > 150) throw new Error("admission"); }, f.coverage);
 	pi.registerProvider("owned", { api: "owned-api", streamSimple: shaped } as any);
 	assert.equal(hasRecoveryAdmission(f.registry, model, f.coverage), true);
 	await assert.rejects(f.configs.get("owned").streamSimple(model, {}, { onPayload: async () => ({ replaced: true }) }).result(), /admission/);
@@ -28,14 +28,29 @@ test("owned final admission follows async replacement AND provider shaping; reje
 test("request-local preparation admission is composed, not overwritten by the foreground guard", async () => {
 	const f = fixture(); let sent = 0, local = 0;
 	const stream = createPayloadStream(payload => ({ ...payload, shaped: true }), () => ({ streamSimple: (_m, _c, options) => ({ async result() { await options.onPayload({}, model); sent++; } }) }));
-	const pi = recoveryProviderAPI(f.pi, () => {}, f.coverage);
+	const pi = recoveryProviderAPI(f.pi, () => () => {}, f.coverage);
 	pi.registerProvider("owned", { api: "owned-api", streamSimple: stream } as any);
 	await assert.rejects(f.configs.get("owned").streamSimple(model, {}, { [PAYLOAD_ADMISSION]: (payload: any) => { assert.equal(payload.shaped, true); local++; throw new Error("local budget"); } }).result(), /local budget/);
 	assert.equal(local, 1); assert.equal(sent, 0);
 });
 
+test("only a bound request is capped; preserve smaller caller limits and unrelated registry clients", () => {
+	const f = fixture();
+	const stream = createPayloadStream(payload => payload, () => ({ streamSimple: (_m, _c, options) => options }));
+	const pi = recoveryProviderAPI(f.pi, (_model, options) => options.sessionId === "owned"
+		? Object.assign(() => {}, { outputRoom: 42000 }) : undefined, f.coverage);
+	pi.registerProvider("owned", { api: model.api, streamSimple: stream } as any);
+	const send = (options: any) => f.configs.get("owned").streamSimple({ ...model, maxTokens: 128000 }, {}, options);
+	assert.equal(send({ sessionId: "owned" }).maxTokens, 42000);
+	assert.equal(send({ sessionId: "owned", maxTokens: 8000 }).maxTokens, 8000);
+	assert.equal(send({ sessionId: "owned" }).disableContinuation, true);
+	assert.equal(send({ sessionId: "other" }).disableContinuation, undefined);
+	assert.equal(send({ sessionId: "other" }).maxTokens, undefined);
+	assert.equal(send({ maxTokens: 90000 }).maxTokens, 90000);
+});
+
 test("catalog updates preserve shaping/API, but foreign API or stream replacements lose coverage", () => {
-	const f = fixture(), pi = recoveryProviderAPI(f.pi, () => {}, f.coverage);
+	const f = fixture(), pi = recoveryProviderAPI(f.pi, () => undefined, f.coverage);
 	pi.registerProvider("unknown", { name: "catalog only" } as any);
 	assert.equal(f.coverage.has("unknown"), false);
 	pi.registerProvider("owned", { api: "owned-api", streamSimple: createPayloadStream(payload => payload, () => ({ streamSimple: () => ({}) })) } as any);
@@ -48,7 +63,7 @@ test("catalog updates preserve shaping/API, but foreign API or stream replacemen
 });
 
 test("unowned custom adapters are preserved but never advertised as admitted", () => {
-	const f = fixture(), pi = recoveryProviderAPI(f.pi, () => {}, f.coverage);
+	const f = fixture(), pi = recoveryProviderAPI(f.pi, () => undefined, f.coverage);
 	const opaque = () => ({});
 	pi.registerProvider("owned", { api: "owned-api", streamSimple: opaque } as any);
 	assert.equal(f.configs.get("owned").streamSimple, opaque);
@@ -60,7 +75,7 @@ test("native object registration preserves auth and guards both stream methods",
 	const native = { id: "owned", auth: { oauth: { sentinel: true } }, getModels: () => [model],
 		stream: (_m: any, _c: any, options: any) => ({ async result() { await options.onPayload({ size: 1 }, model); sent++; } }),
 		streamSimple: (_m: any, _c: any, options: any) => ({ async result() { await options.onPayload({ size: 1 }, model); sent++; } }) };
-	const pi = recoveryProviderAPI(f.pi, () => { throw new Error("guarded"); }, f.coverage);
+	const pi = recoveryProviderAPI(f.pi, () => () => { throw new Error("guarded"); }, f.coverage);
 	(pi.registerProvider as any)(native);
 	assert.equal(f.native.get("owned").auth, native.auth);
 	assert.equal(hasRecoveryAdmission(f.registry, model, f.coverage), true);

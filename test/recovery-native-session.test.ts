@@ -83,7 +83,8 @@ for (const mode of ["success", "base_provider", "delayed_quota", "preflight", "r
 	const settings = SettingsManager.inMemory({ packages: [], compaction: { enabled: true, reserveTokens: 8192, keepRecentTokens: 4096 }, retry: { enabled: false }, ...({ cacheWarming: "off" } as Record<string, unknown>) });
 	const manager = SessionManager.create(dir, join(dir, "sessions"));
 	for (let i = 0; i < 20; i++) {
-		manager.appendMessage({ role: "user", content: `BACKGROUND_FACT=ember; historical note ${i}: ${"background ".repeat(400)}`, timestamp: i * 2 });
+		// Exceed the destination's token budget, not just the old 44,800-byte batch cap.
+		manager.appendMessage({ role: "user", content: `BACKGROUND_FACT=ember; historical note ${i}: ${"background ".repeat(1200)}`, timestamp: i * 2 });
 		manager.appendMessage({ role: "assistant", provider: providers[0], model: models[0].id, api: models[0].api,
 			content: [{ type: "text", text: `Noted ${i}` }], stopReason: "stop", usage, timestamp: i * 2 + 1 });
 	}
@@ -143,6 +144,7 @@ for (const mode of ["success", "base_provider", "delayed_quota", "preflight", "r
 		assert.equal(manager.getEntries().filter((e: any) => e.type === "message" && e.message.role === "user" && JSON.stringify(e.message.content).includes("OWNED_ORIGINAL_REQUEST")).length, 1);
 		if (!expectFailure) {
 			assert.ok(summaries > 1, "whole source exceeds a single preparation request");
+			assert.ok((compactions[0] as any).summary.includes("OWNED_ORIGINAL_REQUEST"), "the actual task survives even when the generator omits it");
 			assert.equal(effects.find(e => e.toolName === "ma_history_search")?.isError, false);
 			assert.ok(JSON.stringify(effects).includes("BACKGROUND_FACT"));
 			const restored = SessionManager.open(manager.getSessionFile()!);
