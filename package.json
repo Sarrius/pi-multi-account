@@ -48,6 +48,8 @@
     "recovery-preparation.ts",
     "recovery-archive.ts",
     "recovery-compaction.ts",
+    "recovery-window.ts",
+    "recovery-handoff.ts",
     "recovery-provider.ts",
     "recovery-tools.ts",
     "auth-file-transaction.ts",

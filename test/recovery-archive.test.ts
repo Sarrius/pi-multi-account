@@ -79,7 +79,7 @@ test("native preparation is complete, read-only, source-cited and bounded", { sk
 	const archive = createRecoveryArchives(() => session), before = session.getEntries().length;
 	const calls: number[] = [];
 	const result = await prepareNativeRecovery({ archives: archive, getSession: () => session, isCurrent: () => true,
-		model: { contextWindow: 16000 }, timeoutMs: 1000, protectedBytes: 0,
+		model: { contextWindow: 16000 }, timeoutMs: 1000, protectedText: "",
 		generate: async request => { calls.push(Buffer.byteLength(JSON.stringify(request))); return { text: "Continue the owned task; reconcile uncertain operations.", stopReason: "stop", hasToolCalls: false }; } });
 	assert.ok(result.passes > 1);
 	assert.equal(session.getEntries().length, before, "preparation cannot commit");
@@ -91,12 +91,31 @@ test("native preparation is complete, read-only, source-cited and bounded", { sk
 	assert.equal(result.isCurrent(), false);
 });
 
+test("a 272k destination can retain a 212480-byte protected prefix without spending the generator's input budget", { skip: !supported }, async () => {
+	const session = make();
+	session.appendMessage({ role: "user", content: "Keep the revised mapping, not the withdrawn one.", timestamp: 1 });
+	const archive = createRecoveryArchives(() => session);
+	let calls = 0;
+	const options = {
+		archives: archive, getSession: () => session, isCurrent: () => true, timeoutMs: 1000,
+		model: { contextWindow: 64000, maxTokens: 4096 }, destination: { contextWindow: 272000 },
+		protectedText: "A".repeat(212480), reserveTokens: 48000,
+		generate: async () => { calls++; return { text: "Use the revised mapping.", stopReason: "stop", hasToolCalls: false }; },
+	};
+	const result = await prepareNativeRecovery(options);
+	assert.ok(result.summary.includes("revised mapping"));
+	assert.equal(calls, 1);
+	archive.discard(result.descriptor.archiveId);
+	await assert.rejects(prepareNativeRecovery({ ...options, model: { contextWindow: 1000000 }, destination: { contextWindow: 64000 } }), /protected_context_exceeds_budget/);
+	assert.equal(calls, 1, "no generation when even the destination prefix will not fit");
+});
+
 test("deadline, cancelled or owner-changed preparation cannot expose a checkpoint", { skip: !supported }, async () => {
 	for (const mode of ["abort", "new_input", "deadline"] as const) {
 		const session = make(); session.appendMessage({ role: "user", content: "Original", timestamp: 1 });
 		const archive = createRecoveryArchives(() => session), controller = new AbortController();
 		await assert.rejects(prepareNativeRecovery({ archives: archive, getSession: () => session, isCurrent: () => true,
-			model: { contextWindow: 16000 }, timeoutMs: mode === "deadline" ? 10 : 1000, protectedBytes: 0, signal: controller.signal,
+			model: { contextWindow: 16000 }, timeoutMs: mode === "deadline" ? 10 : 1000, protectedText: "", signal: controller.signal,
 			generate: async () => {
 				if (mode === "abort") controller.abort();
 				if (mode === "new_input") session.appendMessage({ role: "user", content: "Stop and do something else", timestamp: 2 });
@@ -112,7 +131,7 @@ test("text preparation refuses native images instead of summarizing base64 fragm
 	const session = make(); session.appendMessage({ role: "user", content: [{ type: "image", mimeType: "image/png", data: "AA==" }], timestamp: 1 });
 	const archive = createRecoveryArchives(() => session); let calls = 0;
 	await assert.rejects(prepareNativeRecovery({ archives: archive, getSession: () => session, isCurrent: () => true,
-		model: { contextWindow: 16000 }, timeoutMs: 1000, protectedBytes: 0,
+		model: { contextWindow: 16000 }, timeoutMs: 1000, protectedText: "",
 		generate: async () => { calls++; return { text: "wrong", stopReason: "stop", hasToolCalls: false }; } }), /multimodal_source_unsupported/);
 	assert.equal(calls, 0); assert.equal(archive.list().items.length, 0);
 	assert.equal(session.getEntries().some(e => e.type === "compaction"), false);
@@ -128,7 +147,7 @@ test("invalid native checkpoint reports only a fixed diagnostic and preserves th
 	const session = make(); session.appendMessage({ role: "user", content: "Sensitive owner work", timestamp: 1 });
 	const archive = createRecoveryArchives(() => session);
 	await assert.rejects(prepareNativeRecovery({ archives: archive, getSession: () => session, isCurrent: () => true,
-		model: { contextWindow: 16000 }, timeoutMs: 1000, protectedBytes: 0,
+		model: { contextWindow: 16000 }, timeoutMs: 1000, protectedText: "",
 		generate: async () => ({ text: " ", stopReason: "stop", hasToolCalls: false }) }), /recovery:response:empty/);
 	assert.equal(archive.list().items.length, 0);
 	assert.equal(session.getEntries().filter(e => e.type === "compaction").length, 0);

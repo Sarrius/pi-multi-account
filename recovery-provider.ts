@@ -18,30 +18,41 @@ export function hasRecoveryAdmission(registry: any, model: any, coverage: Map<st
  * Legacy shaping streams consume the symbol AFTER their own transformation;
  * native object providers also get their public final onPayload boundary.
  */
-export function recoveryProviderAPI(pi: ExtensionAPI, admit: (payload: unknown, model: any, options: any) => void, registered: Map<string, RecoveryProviderCoverage>): ExtensionAPI {
+export function recoveryProviderAPI(pi: ExtensionAPI,
+	bind: (model: any, options: any) => (((payload: unknown, actualModel: any) => void) & { outputRoom?: number }) | undefined,
+	registered: Map<string, RecoveryProviderCoverage>): ExtensionAPI {
 	const defaultStream = createPayloadStream(payload => payload);
 	const prior = new Map<string, any>();
 	const priorApi = new Map<string, string>();
-	const wrapOptions = (options: any = {}, direct: boolean) => ({ ...options,
-		[PAYLOAD_ADMISSION]: async (payload: unknown, model: any) => {
+	const wrapOptions = (requestModel: any, options: any = {}, direct: boolean) => {
+		// Bind before awaiting caller hooks: switching models must not silently
+		// disarm a check on an already-built request. Do not reuse server deltas
+		// from a different view, or alter unrelated clients of the registry.
+		const admit = bind(requestModel, options);
+		if (!admit && !(direct && options[PAYLOAD_ADMISSION])) return options;
+		const check = async (payload: unknown, model: any) => {
 			await options[PAYLOAD_ADMISSION]?.(payload, model);
-			admit(payload, model, options);
-		},
-		...(direct ? { onPayload: async (payload: unknown, model: any) => {
-			const proposed = await options.onPayload?.(payload, model);
-			const final = proposed === undefined ? payload : proposed;
-			await options[PAYLOAD_ADMISSION]?.(final, model);
-			admit(final, model, options);
-			return final;
-		} } : {}),
-	});
+			admit?.(payload, model ?? requestModel);
+		};
+		const requested = options.maxTokens ?? requestModel.maxTokens;
+		const cap = admit?.outputRoom;
+		return { ...options, disableContinuation: true, [PAYLOAD_ADMISSION]: check,
+			...(cap && requested > cap ? { maxTokens: cap } : {}),
+			...(direct ? { onPayload: async (payload: unknown, model: any) => {
+				const proposed = await options.onPayload?.(payload, model);
+				const final = proposed === undefined ? payload : proposed;
+				await check(final, model);
+				return final;
+			} } : {}),
+		};
+	};
 	return new Proxy(pi, { get(target, property, receiver) {
 		if (property !== "registerProvider") return Reflect.get(target, property, receiver);
 		return (id: any, config?: any) => {
 			if (typeof id === "object" && id !== null) {
 				const provider = id, wrapped = { ...provider };
 				for (const method of ["stream", "streamSimple"] as const) if (typeof provider[method] === "function")
-					wrapped[method] = (model: any, context: any, options: any) => provider[method](model, context, wrapOptions(options, true));
+					wrapped[method] = (model: any, context: any, options: any) => provider[method](model, context, wrapOptions(model, options, true));
 				if (typeof wrapped.streamSimple === "function") Object.assign(wrapped.streamSimple, { [OWNED_PAYLOAD_STREAM]: true });
 				prior.set(provider.id, wrapped.streamSimple);
 				const api = provider.getModels?.().find((model: any) => !model.type || model.type === "chat")?.api;
@@ -60,7 +71,7 @@ export function recoveryProviderAPI(pi: ExtensionAPI, admit: (payload: unknown, 
 				prior.set(id, stream); priorApi.set(id, api); registered.delete(id);
 				return result;
 			}
-			const streamSimple = Object.assign((model: any, context: any, options: any) => stream(model, context, wrapOptions(options, false)), { [OWNED_PAYLOAD_STREAM]: true });
+			const streamSimple = Object.assign((model: any, context: any, options: any) => stream(model, context, wrapOptions(model, options, false)), { [OWNED_PAYLOAD_STREAM]: true });
 			const result = target.registerProvider(id, { ...config, api, streamSimple });
 			prior.set(id, stream); priorApi.set(id, api);
 			registered.set(id, { apis: new Set([api]), streamSimple, native: false });
