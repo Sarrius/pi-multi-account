@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -15,6 +15,42 @@ const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 test("forced refresh has a guarded same-file transaction rather than callback-side effects", () => {
   assert.equal(typeof (transactions as any).mutateProxyAuthAsync, "function");
+});
+
+test("issue 132: sidecar-only refresh neither creates nor replaces the host auth file", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pim-shadow-refresh-"));
+  const auth = join(root, "auth.json"), sidecar = join(root, "private.json");
+  const refresh = () => transactions.mutateProxyAuthAsync(auth, sidecar, async (current, hidden) => {
+    assert.equal(existsSync(`${auth}.lock`), true);
+    return { auth: current, sidecar: { ...hidden, slot: credential("fresh") }, changed: true };
+  }, "sidecar");
+  try {
+    writeFileSync(sidecar, JSON.stringify({ slot: credential("old") }));
+    await assert.rejects(refresh(), /ENOENT/);
+    assert.equal(existsSync(auth), false);
+    writeFileSync(auth, "{}\n");
+    const inode = statSync(auth).ino;
+    assert.equal(await refresh(), true);
+    assert.equal(statSync(auth).ino, inode);
+    assert.deepEqual(read(sidecar).slot, credential("fresh"));
+    if (process.platform !== "win32") assert.equal(statSync(sidecar).mode & 0o777, 0o600);
+    await assert.rejects(transactions.mutateProxyAuthAsync(auth, sidecar, async (_, hidden) => ({
+      auth: { slot: credential("exposed") }, sidecar: hidden, changed: true,
+    }), "sidecar"), /cannot modify/);
+    assert.deepEqual(read(auth), {});
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("issue 132: no proxy-only exchange under an alias of the host lock", { skip: process.platform === "win32" }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "pim-linked-refresh-"));
+  try {
+    const auth = join(root, "auth.json"), target = join(root, "actual.json"), privatePath = join(root, "private.json");
+    writeFileSync(target, "{}"); symlinkSync(target, auth); writeFileSync(privatePath, "{}");
+    await assert.rejects(transactions.mutateProxyAuthAsync(auth, privatePath, async () => {
+      assert.fail("do not spend a rotating token outside the resolved host lock");
+    }, "sidecar"), /regular auth/);
+    assert.equal(existsSync(`${auth}.lock`), false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 for (const fault of ["abort", "replace-lock", "foreign-sidecar-write"]) {

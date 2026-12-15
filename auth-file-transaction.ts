@@ -1,7 +1,7 @@
 /** Pi-compatible cross-process auth lock and crash-safe OAuth shadow publication. */
 import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, rmdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, rmdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { mkdir } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -66,11 +66,13 @@ export async function mutateProxyAuthAsync(
   authPath: string,
   sidecarPath: string,
   transform: (auth: Auth, sidecar: Auth, signal: AbortSignal) => Promise<Plan>,
-  mode: "shadow" | "restore",
+  mode: "shadow" | "restore" | "sidecar",
   options: { signal?: AbortSignal } = {},
 ): Promise<boolean> {
-  mkdirSync(dirname(authPath), { recursive: true, mode: 0o700 });
-  if (!existsSync(authPath)) {
+  // A proxy-only refresh must already have a publication. Never create or
+  // replace the host credential file to gain admission to this transaction.
+  if (mode !== "sidecar") mkdirSync(dirname(authPath), { recursive: true, mode: 0o700 });
+  if (mode !== "sidecar" && !existsSync(authPath)) {
     try { writeFileSync(authPath, "{}\n", { mode: 0o600, flag: "wx" }); }
     catch (error: any) { if (error?.code !== "EEXIST") throw error; }
   }
@@ -129,6 +131,11 @@ export async function mutateProxyAuthAsync(
       if (!stillOwned()) throw new Error("Auth storage lock was replaced or disappeared before commit");
     };
     assertOwned();
+    // Modern hosts resolve symlinked auth paths before locking. Do not rotate
+    // a one-use token under a different lease or replace a linked sidecar.
+    if (mode === "sidecar" && (!lstatSync(authPath).isFile() || !lstatSync(sidecarPath).isFile())) {
+      throw new Error("Proxy refresh requires regular auth and sidecar files");
+    }
     const auth = read(authPath), sidecar = read(sidecarPath);
     const authBefore = JSON.stringify(auth), sidecarBefore = JSON.stringify(sidecar);
     // Do not race this promise against cancellation: a refresh that ignores its
@@ -142,7 +149,10 @@ export async function mutateProxyAuthAsync(
     if (JSON.stringify(read(authPath)) !== authBefore || JSON.stringify(read(sidecarPath)) !== sidecarBefore) {
       throw new Error("Auth storage changed during refresh; refusing stale commit");
     }
-    if (mode === "shadow") {
+    if (mode === "sidecar") {
+      if (JSON.stringify(plan.auth) !== authBefore) throw new Error("Proxy refresh cannot modify host credentials");
+      atomicWrite(sidecarPath, plan.sidecar);
+    } else if (mode === "shadow") {
       atomicWrite(sidecarPath, plan.sidecar);
       assertOwned();
       atomicWrite(authPath, plan.auth);
