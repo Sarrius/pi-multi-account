@@ -66,7 +66,7 @@ for (const mode of ["image_manual", "image_threshold", "image_overflow", "image_
 			manager.appendMessage({ role: "user", content: "NEW_AFTER_INDEX", timestamp: Date.now() });
 		}
 		if (replay) {
-			if (images) manager.appendMessage({ role: "system", content: "s".repeat(126000), timestamp: 99 });
+			if (images) manager.appendMessage({ role: "system", content: "s".repeat(126000), timestamp: 99 } as unknown as Parameters<typeof manager.appendMessage>[0]);
 			// Pi estimates visible text. The same-model request also replays large opaque signatures.
 			manager.appendMessage({ role: "user", content: "BATCH_TASK", timestamp: 100 });
 			for (let i = 0; i < 8; i++) {
@@ -234,7 +234,21 @@ for (const mode of ["image_manual", "image_threshold", "image_overflow", "image_
 			assert.equal(session.model.provider, providers[0], "summarizer selection cannot switch the foreground route");
 			const cuts = manager.getBranch().filter((e: any) => e.type === "compaction" && !e.details?.multiAccountLocalV1);
 			assert.equal(cuts.length, refused ? 0 : 1);
-			assert.ok(requests.every(r => r.text.includes(`Additional focus: ${focus}`) && !/NOT_SUMMARY_TEXT|Local working set|coherent current-work handoff/.test(r.text)));
+			assert.ok(requests.every(r => !/NOT_SUMMARY_TEXT|Local working set|coherent current-work handoff/.test(r.text)));
+			// Compare against a native control with the fixture's private blocks removed.
+			// Pi through 1.3 applies custom focus to history but not a split prefix.
+			const control: string[] = [];
+			if (["ordinary", "large_alternative", "native_host", "split_retry"].includes(mode)) {
+				const history = preparation.messagesToSummarize.map((m: any) => m.role === "assistant"
+					? { ...m, content: m.content.filter((b: any) => b.type === "text") } : m);
+				await compact({ ...preparation, messagesToSummarize: history }, models[Number(large)] as any, undefined, undefined, focus, undefined, "off",
+					((m: any, c: any) => { control.push(text(c)); return response(m, 1); }) as any);
+			}
+			for (const request of requests) {
+				if (mode === "split_retry" && request.text.includes("SMALL_TURN_PREFIX"))
+					assert.equal(request.text, control.at(-1), "preserve Pi's complete native prefix prompt, including any focus");
+				else assert.ok(request.text.includes(`Additional focus: ${focus}`));
+			}
 			const routes = requests.map(r => r.provider);
 			if (mode === "revoked_index") assert.deepEqual(routes, []);
 			if (["policy", "timeout", "retry_unchanged"].includes(mode)) assert.deepEqual(routes, [providers[1]]);
@@ -253,9 +267,6 @@ for (const mode of ["image_manual", "image_threshold", "image_overflow", "image_
 				assert.equal(guarded, requests.length);
 				assert.equal(cut.fromHook, true, "the managed route calls native compact under the pre-send guard");
 				assert.ok(manager.getBranch().some((e: any) => e.customType === "multi-account:summary-flight:v1" && e.id === cut.parentId));
-				const control: string[] = [];
-				await compact(preparation, models[Number(large)] as any, undefined, undefined, focus, undefined, "off",
-					((m: any, c: any) => { control.push(text(c)); return response(m, 1); }) as any);
 				assert.ok(control.length === requests.length && control.every((s, i) => s === requests[i].text), "same native summary prompt as unmodified Pi");
 			}
 			if (mode === "quota") assert.deepEqual(routes, providers);

@@ -8581,7 +8581,10 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 				try {
 					const run = (preparation: typeof p) => withCompactionSignal(compactOnRoute({ preparation, model,
 						focus: event.customInstructions, thinking: pi.getThinkingLevel?.(), signal, scale: scale(model), check, exactResponse: !!role,
-						retry: (pi as any).getSettings?.()?.retry,
+						// Hosts without getSettings cannot confirm that the owner allows
+						// retries. Do not silently restore Pi's default retry budget.
+						retry: typeof (pi as any).getSettings === "function" ? (pi as any).getSettings()?.retry :
+							{ enabled: false, maxRetries: 0, baseDelayMs: 0 },
 						pendingInput,
 						onAccountRefusal: (status, until) => { denied = status; retryAt = until; },
 						onPartComplete: () => { lastCompletedStep = steps; parts++; },
@@ -8728,7 +8731,12 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			// Stock preflight can proceed despite a veto. A non-owned adapter has
 			// no final payload fence. Stop this run, not a later prompt on another route.
 			if (!managed && typeof event.registerNativeRecovery !== "function" && event.reason === "threshold" && !event.signal?.aborted && epoch === chainEpoch &&
-				recoveryRouteKey(ctx.model) === route && ctx.isIdle?.() === false) ctx.abort?.();
+				recoveryRouteKey(ctx.model) === route && ctx.isIdle?.() === false) {
+				// Older Pi can acknowledge abort before a run signal exists but
+				// still start the pending response. Stop only that same preflight.
+				if (!insideRun && !ctx.signal) preflightStop = { session: ctx.sessionManager.getSessionId(), route };
+				ctx.abort?.();
+			}
 			// The policy/access diagnostic has already been emitted. Don't then
 			// recommend another account, especially for an opaque refusal.
 			if (code === "recovery:access_refused") return compactionCancelled("Summary paused after access refusal. History retained.");
@@ -11703,6 +11711,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		throw new Error(heldForQuota);
 	}
 	let quiet: (Pause & { until: number }) | undefined;
+	let preflightStop: { session: string; route: string } | undefined;
 	let startingStop = false, insideRun = false, cancelledStream = false;
 	let streamingInput = false, deferredCut = false;
 	const retryPaused = "Summary retry paused. Original history retained. Reconcile any previous request first. To retry explicitly, supply a focus with /compact <focus>.";
@@ -11726,6 +11735,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		blockedFlight = undefined;
 		notifiedAttempt = undefined;
 		localSummaryStop = undefined;
+		preflightStop = undefined;
 		startingStop = insideRun = cancelledStream = streamingInput = deferredCut = false;
 	}
 	function stopCheckpointRun(ctx: any) {
@@ -12102,7 +12112,9 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 	safeOn("agent_start", (_event, ctx) => {
 		insideRun = true;
 		localSummaryStop = undefined;
-		const stop = startingStop;
+		const stop = startingStop || (preflightStop && preflightStop.session === ctx.sessionManager.getSessionId() &&
+			preflightStop.route === recoveryRouteKey(ctx.model));
+		preflightStop = undefined;
 		startingStop = false;
 		if (stop) stopCheckpointRun(ctx);
 		else stopBlockedFlight(ctx);
@@ -12324,6 +12336,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			compactionObservation?.refusedAccounts?.has(source.provider) ? refusalUntil(source.provider) : 0;
 		checkpoint = quiet = undefined;
 		blockedFlight = undefined;
+		preflightStop = undefined;
 		startingStop = cancelledStream = streamingInput = deferredCut = false;
 		if (recoveryProvisional) {
 			if (event.compactionEntry?.details?.[RECOVERY_DETAIL]?.archiveId === recoveryProvisional) archives.committed(recoveryProvisional);
@@ -14282,8 +14295,10 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 	safeOn("input", async (event, ctx) => {
 		// Stock can finish a delayed steer as a new prompt after the stopped
 		// stream settles. Preserve it without authorizing more work.
-		if (!event.streamingBehavior) startingStop = cancelledStream = streamingInput = false;
-		else streamingInput = true;
+		if (!event.streamingBehavior) {
+			preflightStop = undefined;
+			startingStop = cancelledStream = streamingInput = false;
+		} else streamingInput = true;
 		if (accidentalDirectStartup && ctx.model?.provider === "openai" &&
 			ctx.model?.id === "gpt-5.5") {
 			await avoidAccidentalDirectApi(ctx);

@@ -10348,7 +10348,9 @@ test("repeated 500s on an automatic same-model retry trip the breaker instead of
 	await finishError(t, provider, "gpt-5.5", error);
 
 	for (let attempt = 0; attempt < 3; attempt++) {
-		await wait(1100);
+		// A busy CI runner can miss the 100 ms margin above the 1 s wake floor.
+		const deadline = performance.now() + 5000;
+		while (t.rec.sent.length === attempt && performance.now() < deadline) await wait(25);
 		assert.equal(t.rec.sent.length, attempt + 1, "one extension retry per recovery attempt");
 		await t.fire("before_agent_start", {});
 		await finishError(t, provider, "gpt-5.5", error);

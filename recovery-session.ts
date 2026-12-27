@@ -1,10 +1,19 @@
 import * as host from "@earendil-works/pi-coding-agent";
+import * as ai from "@earendil-works/pi-ai";
 import { convertToLlm, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createRecoverySource, type RecoverySourceRecord } from "./recovery-source.ts";
 
 export const recoveryProjectionSupported = typeof (host as unknown as { buildSessionProjection?: unknown }).buildSessionProjection === "function";
 
 type ProjectionMessages = Parameters<typeof convertToLlm>[0];
+// System updates and the transcript helper postdate the original session API.
+// Don't synthesize a folded prompt from raw history on an older host.
+export const isSystemUpdate = (message: { role: string }) => message.role === "system";
+export function projectedSystem(messages: ProjectionMessages) {
+	if ("getCurrentSystemMessage" in ai && typeof ai.getCurrentSystemMessage === "function")
+		return ai.getCurrentSystemMessage(messages);
+	if (messages.some(isSystemUpdate)) throw new Error("recovery_source:system_projection_unsupported");
+}
 /** Optional capability: older hosts must not fall back to unedited raw journal data. */
 export interface RecoveryProjectionSession extends Pick<ExtensionContext["sessionManager"], "getSessionId" | "getLeafId" | "getBranch"> {
 	getSessionFile?: () => string | undefined;

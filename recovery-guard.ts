@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import type { RecoveryProjectionSession } from "./recovery-session.ts";
+import { isSystemUpdate, type RecoveryProjectionSession } from "./recovery-session.ts";
 
 /** Native supported hosts consume these fields synchronously after ALL before-
  * compaction handlers settle and immediately before appendCompaction. Accessors
@@ -53,7 +53,7 @@ export function hasLocalAbort(session: RecoveryProjectionSession, flightId: stri
 		if (!entry || entry.sourceEntry.type !== "message" || !("parentId" in entry.sourceEntry) ||
 			entry.sourceEntry.parentId !== entries[i - 1].sourceEntry.id || entry.messages.length !== 1) return false;
 		const m = entry.messages[0];
-		if (m.role === "system") continue;
+		if (isSystemUpdate(m)) continue;
 		return m.role === "assistant" && m.stopReason === "aborted" && !m.responseId && m.usage?.totalTokens === 0 &&
 			m.model === model.id && m.provider === model.provider && m.api === model.api;
 	}

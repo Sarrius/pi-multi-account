@@ -4,7 +4,9 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { createRecoveryArchives } from "../recovery-archive.ts";
 import { prepareLocalRecovery } from "../recovery-local.ts";
 
-const make = () => SessionManager.inMemory("/tmp/owned-local-cut");
+const make = () => SessionManager.inMemory("/tmp/owned-local-cut") as SessionManager & {
+	appendContextEdit(targetId: string, replacement: { content: string } | null): string;
+};
 const options = { skip: typeof (make() as any).buildSessionProjection !== "function" };
 const destination = { contextWindow: 200000, maxTokens: 32768, provider: "smaller", id: "local-test" };
 const usage = { input: 999999, cacheRead: 0, cacheWrite: 0, totalTokens: 1000000, output: 1,

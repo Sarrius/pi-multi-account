@@ -7,7 +7,7 @@ import { compactionAccessFailure } from "./compaction-summary.ts";
 import { RECOVERY_DETAIL, type createRecoveryArchives } from "./recovery-archive.ts";
 import { recoveryOutputTokenLimit } from "./recovery-guard.ts";
 import { recoveryRouteKey } from "./recovery-handoff.ts";
-import type { RecoveryProjectionSession } from "./recovery-session.ts";
+import { isSystemUpdate, projectedSystem, type RecoveryProjectionSession } from "./recovery-session.ts";
 import { destinationBudget, estimateRecoveryTokens, fitsDestination, planDestination, type DestinationSettings, type RecoveryModel } from "./recovery-window.ts";
 
 type Preparation = Parameters<typeof pi.compact>[0];
@@ -20,13 +20,19 @@ export const semanticKey = "multiAccountPiSummaryV1";
 
 // The native preparation has two independent requests, not one model turn
 // containing the foreground system, tools, usage records and full tool output.
+// Old Pi serializers include thinking in their summaries. Filter the summary
+// copy before both estimation and generation, never the replay or the journal.
+function summaryInput(messages: Messages): Messages {
+	return messages.map(m => m.role === "assistant" && m.content.some(b => b.type === "thinking")
+		? { ...m, content: m.content.filter(b => b.type !== "thinking") } : m);
+}
 const serialize = (messages: Messages) => pi.serializeConversation(pi.convertToLlm(messages));
 function size(text: string) {
 	const encoded = JSON.stringify(text);
 	return { tokens: estimateRecoveryTokens(encoded), bytes: Buffer.byteLength(encoded) };
 }
 function requestSize(messages: Messages, previous?: string, focus?: string) {
-	return size([serialize(messages), previous, focus].join("\n"));
+	return size([serialize(summaryInput(messages)), previous, focus].join("\n"));
 }
 export function summaryShape(p: Preparation, focus?: string) {
 	const prefix = p.isSplitTurn && p.turnPrefixMessages.length > 0;
@@ -104,9 +110,9 @@ function retainRepairTurn(p: Preparation, session: RecoveryProjectionSession, ma
 	let start = stamp - 1;
 	while (start >= 0 && !entries[start].messages.some(m => m.role === "user" || m.role === "custom")) start--;
 	if (start < 0 || entries.slice(start, cut).some(e => e.sourceEntry.type === "compaction")) return;
-	const changes = entries.slice(stamp, cut).flatMap(e => e.messages.filter(m => m.role !== "system"));
+	const changes = entries.slice(stamp, cut).flatMap(e => e.messages.filter(m => !isSystemUpdate(m)));
 	if (changes.some(m => m.role !== "user")) return;
-	const turn = entries.slice(start, stamp).flatMap(e => e.messages.filter(m => m.role !== "system"));
+	const turn = entries.slice(start, stamp).flatMap(e => e.messages.filter(m => !isSystemUpdate(m)));
 	if (turn.at(-1)?.role !== "toolResult" || (turn[0]?.role === "custom" && entries[start].sourceEntry.type !== "custom_message")) return;
 	// Only intact batches from the current projection. Do not recover a
 	// missing call/result from the underlying journal or summary text.
@@ -230,7 +236,8 @@ function advanceCut(p: Preparation, tail: Tail, count: number): Preparation {
 	const fileOps = { read: new Set(p.fileOps.read), written: new Set(p.fileOps.written), edited: new Set(p.fileOps.edited) };
 	for (const m of moved) {
 		const calls = m.role === "assistant" ? m.content.filter(b => b.type === "toolCall") :
-			m.role === "toolResult" ? m.nestedCalls?.calls ?? [] : [];
+			m.role === "toolResult" && "nestedCalls" in m ?
+				(m.nestedCalls as { calls?: { name: string; arguments?: { path?: unknown } }[] } | undefined)?.calls ?? [] : [];
 		for (const call of calls) {
 			const path = call.arguments?.path;
 			if (typeof path !== "string" || !path) continue;
@@ -252,7 +259,7 @@ export function planRetained(p: Preparation, session: RecoveryProjectionSession,
 	const cut = entries.findIndex(e => e.sourceEntry.id === p.firstKeptEntryId);
 	if (cut < 0) throw new Error("recovery:missing_boundary");
 	// Pi folds system updates into a single checkpoint on appendCompaction.
-	const system = ai.getCurrentSystemMessage(entries.flatMap(e => e.messages));
+	const system = projectedSystem(entries.flatMap(e => e.messages));
 	if (system) settings = { ...settings, transcriptText: JSON.stringify([system]) };
 	const pending: Messages = [];
 	for (const { messages } of [...entries].reverse()) {
@@ -263,7 +270,7 @@ export function planRetained(p: Preparation, session: RecoveryProjectionSession,
 	const tail: Tail = [];
 	for (const { sourceEntry, messages } of entries.slice(cut)) {
 		if (sourceEntry.type === "compaction") continue;
-		for (const message of messages) if (message.role !== "system") tail.push({ id: sourceEntry.id, message });
+		for (const message of messages) if (!isSystemUpdate(message)) tail.push({ id: sourceEntry.id, message });
 	}
 	const plan = (from: number, summary = "") => planDestination([
 		{ role: "compactionSummary", summary, tokensBefore: p.tokensBefore, timestamp: 0 },
@@ -718,14 +725,16 @@ export async function compactOnRoute(options: {
 	const settings = options.exactResponse ? undefined : pi.SettingsManager.inMemory({ retry: options.retry });
 	const retry = settings?.getRetrySettings();
 	const transportRetry = model.api === "openai-codex-responses" && settings?.getProviderRetrySettings?.();
-	const p = { ...options.preparation };
+	const p = { ...options.preparation,
+		messagesToSummarize: summaryInput(options.preparation.messagesToSummarize),
+		turnPrefixMessages: summaryInput(options.preparation.turnPrefixMessages) };
 	const maxTokens = scale === 1 && summaryFits(summaryShape(p, focus), model, model.maxTokens)
 		? model.maxTokens : recoveryOutputTokenLimit(model);
 	const key = options.exactResponse ? summaryEndpoint : recoveryRouteKey;
 	const route = key(model);
 	let completed = 0, completeReply = false;
 	const owned = !options.exactResponse && model.api === "openai-codex-responses" && !!options.automaticWire;
-	const agentCap = retry?.maxAgentDelayMs ?? 60_000;
+	const agentCap = retry && "maxAgentDelayMs" in retry && typeof retry.maxAgentDelayMs === "number" ? retry.maxAgentDelayMs : 60_000;
 	const providerCap = transportRetry && transportRetry.maxRetryDelayMs;
 	const serviceCap = Math.max(0, Math.min(60_000, agentCap, providerCap || 60_000));
 	let attempts = 0, unavailable = 0, partFailures = 0, nextRequest = 0;
@@ -891,7 +900,7 @@ export async function compactOnRoute(options: {
 			else hi = mid;
 		}
 		if (!lo) throw new Error("recovery:single_message_or_previous_summary_exceeds_budget");
-		const next = await pi.generateSummaryWithUsage(p.messagesToSummarize.slice(0, lo), model, undefined, undefined,
+		const next = await pi.generateSummaryWithUsage(p.messagesToSummarize.slice(0, lo), model, p.settings.reserveTokens, undefined,
 			undefined, signal, focus, p.previousSummary, thinking, stream as any, undefined, retry);
 		check();
 		prior.push(next.usage);

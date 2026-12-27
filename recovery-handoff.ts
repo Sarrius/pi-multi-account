@@ -1,4 +1,4 @@
-import * as ai from "@earendil-works/pi-ai";
+import { projectedSystem } from "./recovery-session.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { RECOVERY_DETAIL, RECOVERY_VIEW } from "./recovery-archive.ts";
 import { recoveryProjectionKey } from "./recovery-guard.ts";
@@ -74,7 +74,7 @@ export function createDestinationHandoff(pi: ExtensionAPI,
 			// sections and tools twice. Let the adapter build the actual body
 			// with a conservative output cap. Never rewrite messages or waive
 			// bind()'s final check if it really does transmit both versions.
-			const current = ai.getCurrentSystemMessage(system);
+			const current = projectedSystem(system);
 			if (!current) return;
 			plan = preview([current]);
 		}

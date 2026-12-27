@@ -5,6 +5,7 @@ import { planRetained } from "../recovery-semantic.ts";
 import { createDestinationHandoff } from "../recovery-handoff.ts";
 import { fitsDestination, planDestination } from "../recovery-window.ts";
 
+const projection = { skip: !("buildSessionProjection" in SessionManager.prototype) };
 const model = { id: "fixture", api: "openai-codex-responses", provider: "fixture",
 	input: ["text", "image"], contextWindow: 272000, maxTokens: 128000 };
 const settings = { protectedText: "s".repeat(128000), reserveTokens: 48000, keepRecentTokens: 30000, enabled: true };
@@ -14,7 +15,7 @@ const prompt = { role: "user", content: "x".repeat(34000), timestamp: 1 } as con
 const usage = { input: 223759, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 223760,
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 
-test("a long native summary still fits next to the latest two PNG results without changing any bytes", () => {
+test("a long native summary still fits next to the latest two PNG results without changing any bytes", projection, () => {
 	const session = SessionManager.inMemory("/tmp/pi-image-accounting");
 	session.appendMessage(prompt);
 	const firstKeptEntryId = session.appendMessage({ role: "assistant", api: model.api, provider: model.provider,
@@ -58,7 +59,7 @@ test("Responses PNGs consume vision tokens and full transport bytes for user, to
 	}
 });
 
-test("a reloaded prompt can replace a checkpoint section; only the real final request can pass", () => {
+test("a reloaded prompt can replace a checkpoint section; only the real final request can pass", projection, () => {
 	const sessionManager = SessionManager.inMemory("/tmp/pi-checkpoint-sections");
 	const old = "OLD".repeat(125000), current = "NEW".repeat(125000);
 	const ctx = { model, sessionManager, getSystemPrompt: () => current };

@@ -19,6 +19,7 @@ const { fitsDestination } = await import("../recovery-window.ts");
 const { createDestinationHandoff } = await import("../recovery-handoff.ts");
 const { recoveryProviderAPI } = await import("../recovery-provider.ts");
 const { createPayloadStream } = await import("../provider-payload-stream.ts");
+const projection = { skip: !("buildSessionProjection" in SessionManager.prototype) };
 const goalEntry = process.env.PI_GOAL_TEST_ENTRY;
 const provider = "openai-codex-account-2", api = "openai-codex-responses" as const, id = "gpt-6-sol";
 const alternate = process.env.PI_TEST_EXACT_SUMMARY === "1" ? "openai-codex-account-3" : undefined;
@@ -38,7 +39,7 @@ after(() => rmSync(dir, { recursive: true, force: true }));
 
 // A low usage receipt after a successful answer does not make a large
 // next request small. These cover the post-transition, same-route path.
-test("managed Codex: protect a later reply without changing usage, continuation or other clients", async () => {
+test("managed Codex: protect a later reply without changing usage, continuation or other clients", projection, async () => {
 	const manager = SessionManager.inMemory(dir), controller = new AbortController();
 	const route = { ...model, contextWindow: 272000, maxTokens: 128000 };
 	const ctx = { model: route, sessionManager: manager, signal: controller.signal };
@@ -73,7 +74,7 @@ test("managed Codex: protect a later reply without changing usage, continuation 
 	await assert.rejects(options.onPayload({ input: "small" }, route), { name: "AbortError" });
 });
 
-test("ordinary view is confined to the actual managed run and cannot be borrowed by a later one", () => {
+test("ordinary view is confined to the actual managed run and cannot be borrowed by a later one", projection, () => {
 	const manager = SessionManager.inMemory(dir);
 	const run = new AbortController();
 	const ctx = { model, sessionManager: manager, signal: run.signal };
