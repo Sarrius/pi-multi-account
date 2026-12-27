@@ -23,6 +23,7 @@ export interface RecoveryProjectionSession extends Pick<ExtensionContext["sessio
 export function captureRecoverySource(
 	getSession: () => RecoveryProjectionSession,
 	limits: { maxSourceBytes: number; maxReplyBytes: number; atLeafId?: string },
+	inspect?: (records: readonly RecoverySourceRecord[]) => void,
 ) {
 	const session = getSession();
 	if (typeof session.buildSessionProjection !== "function") throw new Error("recovery_source:projection_unsupported");
@@ -76,7 +77,7 @@ export function captureRecoverySource(
 		});
 	}
 	if (session.getLeafId() !== currentLeaf || getSession().getSessionId() !== sessionId || getSession().getSessionFile?.() !== sessionFile) throw new Error("recovery_source:stale_scope");
-	return Object.assign(createRecoverySource({ ...limits, scopeId: `${sessionId}:${leafId}`, records,
+	const source = Object.assign(createRecoverySource({ ...limits, jsonFrames: true, scopeId: `${sessionId}:${leafId}`, records,
 		isCurrent() {
 			const current = getSession();
 			if (current.getSessionId() !== sessionId || current.getSessionFile?.() !== sessionFile) return false;
@@ -85,4 +86,8 @@ export function captureRecoverySource(
 				!active.some(entry => editsCapturedAncestry(entry) && !editIds.has(entry.id));
 		},
 	}), { hasImages });
+	// Same public frames as the archive, once, after scope/size validation. Never
+	// page back through thousands of 2 KiB tool replies to build a local view.
+	try { inspect?.(records); return source; }
+	catch (error) { source.close(); throw error; }
 }

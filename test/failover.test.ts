@@ -2626,6 +2626,24 @@ test("Qwen requests rewrite the OpenAI-only 'developer' role to 'system'", async
 	);
 });
 
+test("explicit re-selection of the active slot with multiple models does not cool or rotate it", async () => {
+	const provider = "openai-codex-account-8", id = "gpt-6-luna";
+	const t = setup({ current: { provider, id },
+		accounts: { [provider]: { type: "oauth", access: "a", refresh: "r", accountId: "one" } },
+		hostCodexModels: ["gpt-6-sol", id], config: { childProxy: false, preferLatestModel: false,
+			preferredModels: { "openai-codex": ["gpt-6-sol", id] } } });
+	try {
+		await t.fire("session_start");
+		t.rec.setModels.length = 0;
+		await t.command(`switch ${provider}`);
+		assert.match(t.rec.notifies.at(-1) ?? "", /already on openai-codex-account-8\/gpt-6-luna/);
+		assert.deepEqual(t.rec.setModels, []);
+		assert.ok(!(t.readState().exhaustedUntilByProvider?.[provider] > Date.now()));
+		await t.command(`switch ${provider}/gpt-6-sol`);
+		assert.equal(t.rec.setModels.at(-1), `${provider}/gpt-6-sol`);
+	} finally { await t.fire("session_shutdown"); }
+});
+
 test("manual switch revives a stuck invalidation and selects the account", async () => {
 	// Real report: `/multi-account switch alibaba` answered "no usable model, make sure it is logged
 	// in" for a freshly-keyed account. Cause: the slot was invalidated earlier (e.g. by the wrong
@@ -2984,6 +3002,14 @@ test("slash commands bypass the cooldown input queue", async () => {
 	assert.equal(t.rec.sent.length, 0);
 });
 
+test("the host reserving input preparation is not an active run: print mode retains its original prompt", async () => {
+	const t = setup({ current: { provider: "anthropic", id: "claude-opus-4-8" }, idle: false });
+	// Pi reserves the prompt before input hooks. Its run signal does not exist yet.
+	t.ctx.signal = undefined;
+	assert.deepEqual(await t.input("print this answer"), { action: "continue" });
+	assert.deepEqual(t.rec.sent, [], "print exits before a detached replacement can finish");
+});
+
 test("a user prompt arriving during an automatic turn is queued as a follow-up instead of racing the active run", async () => {
 	const t = setup({
 		current: { provider: "anthropic", id: "claude-opus-4-8" },
@@ -3023,6 +3049,74 @@ test("Esc abort stops the chain and clears pending resume", async () => {
 		0,
 		"cancelled timer must not resurrect the task",
 	);
+});
+
+test("a stopped or replaced Goal vetoes recovery even across an awaited model switch", async () => {
+	for (const next of [null, { id: "old", status: "paused" }, { id: "new", status: "active" }]) {
+		let goal: any = { id: "old", status: "active" };
+		const t = setup({
+			current: { provider: "anthropic", id: "claude-opus-4-8" },
+			setModelBlocks: async () => { goal = next; },
+		});
+		t.ctx.sessionManager = { getBranch: () => [{ type: "custom", customType: "goal-state", data: { goal } }] };
+		try {
+			await t.fire("agent_start");
+			await finishError(t, "anthropic", "claude-opus-4-8", "429 rate limit");
+			assert.equal(goal, next, "the switch crossed the control change");
+			assert.equal(t.rec.continueCalls.length, 0);
+			assert.equal(t.rec.sent.length, 0);
+			assert.equal(t.readState().pendingFrom, undefined);
+		} finally { await t.fire("session_shutdown"); }
+	}
+});
+
+test("only a pending recovery in the same session defers an independent automatic turn", async () => {
+	const t = setup({ accounts: ONE_ACCOUNT, current: { provider: "anthropic", id: "claude-opus-4-8" }, config: { childProxy: false } });
+	t.ctx.sessionManager = { getBranch: () => [], getSessionId: () => "recovering" };
+	const deferred = (sessionId: string) => {
+		let count = 0;
+		t.pi.events.emit("pi:automatic-turn-check:v1", { sessionId, defer() { count++; } });
+		return count;
+	};
+	try {
+		await t.fire("session_start");
+		assert.equal(deferred("recovering"), 0);
+		await finishError(t, "anthropic", "claude-opus-4-8", "429 rate limit");
+		assert.ok(t.readState().pendingFrom);
+		assert.equal(deferred("other"), 0);
+		assert.equal(deferred("recovering"), 1);
+		await t.command("stop");
+		assert.equal(deferred("recovering"), 0);
+	} finally { await t.fire("session_shutdown"); }
+	assert.equal(deferred("recovering"), 0);
+});
+
+test("a Goal blocked after injection retires the watchdog before it can abort unrelated work", async (context) => {
+	const goal = { id: "original", status: "active" };
+	const t = setup({ current: { provider: "anthropic", id: "claude-opus-4-8" }, omitContinueAgent: true,
+		config: { childProxy: false, stuckWatchdogMs: 1000 } });
+	t.ctx.sessionManager = { getBranch: () => [{ type: "custom", customType: "goal-state", data: { goal } }] };
+	try {
+		await t.fire("agent_start");
+		context.mock.timers.enable({ apis: ["setTimeout"] });
+		await finishError(t, "anthropic", "claude-opus-4-8", "Provided authentication token is expired. Please try signing in again.");
+		assert.equal(t.rec.sent.length, 1);
+		goal.status = "blocked";
+		await t.fire("agent_settled", { aborted: true });
+		context.mock.timers.tick(1000);
+		assert.equal(t.rec.aborts, 0);
+		assert.equal(t.readState().pendingFrom, undefined);
+	} finally { await t.fire("session_shutdown"); }
+});
+
+test("a historical paused Goal does not suppress ordinary new work", async () => {
+	const t = setup({ current: { provider: "anthropic", id: "claude-opus-4-8" } });
+	t.ctx.sessionManager = { getBranch: () => [{ type: "custom", customType: "goal-state", data: { goal: { id: "old", status: "paused" } } }] };
+	try {
+		await t.fire("agent_start");
+		await finishError(t, "anthropic", "claude-opus-4-8", "429 rate limit");
+		assert.equal(t.rec.continueCalls.length, 1);
+	} finally { await t.fire("session_shutdown"); }
 });
 
 test("all-limited work resumes in the same live session after cooldown", async () => {
@@ -3895,6 +3989,26 @@ test("invalidation no longer writes a 365-day cooldown entry", async () => {
 	);
 });
 
+test("revive reports a no-op without promising account availability", async () => {
+	const t = setup({ current: { provider: "anthropic", id: "claude-opus-4-8" } });
+	for (const target of ["not-configured", "all"]) {
+		await t.command(`revive ${target}`);
+		assert.match(t.rec.notifies.at(-1) ?? "", /nothing to revive/i);
+		assert.doesNotMatch(t.rec.notifies.at(-1) ?? "", /back in rotation/i);
+	}
+});
+
+test("revive distinguishes a cleared cooldown from a deferred state write", async () => {
+	const t = setup({ current: EXTERNAL_CLAUDE_MODEL, seedCooldownsMsFromNow: { "claude-code": 60_000, sibling: 60_000 } });
+	await t.command("revive claude-code");
+	assert.match(t.rec.notifies.at(-1) ?? "", /cleared.*cooldown/i);
+	assert.equal(t.readState().exhaustedUntilByProvider?.["claude-code"], undefined);
+	const release = createRequire(import.meta.url)("proper-lockfile").lockSync(STATE, { realpath: false });
+	try { await t.command("revive sibling"); } finally { release(); }
+	assert.match(t.rec.notifies.at(-1) ?? "", /could not confirm/i);
+	assert.ok(t.readState().exhaustedUntilByProvider?.sibling);
+});
+
 test("/multi-account revive restores an invalidated account to rotation", async () => {
 	const accounts = {
 		anthropic: { type: "oauth", access: "a", refresh: "ar" },
@@ -3919,6 +4033,8 @@ test("/multi-account revive restores an invalidated account to rotation", async 
 	assert.ok(t.readState().invalidatedByProvider?.anthropic);
 	// Revive it.
 	await t.command("revive anthropic");
+	assert.match(t.rec.notifies.at(-1) ?? "", /cleared 1 invalidation/i);
+	assert.doesNotMatch(t.rec.notifies.at(-1) ?? "", /back in rotation/i);
 	assert.ok(
 		!t.readState().invalidatedByProvider?.anthropic,
 		"revive must clear the invalidation",
@@ -6193,6 +6309,63 @@ test("remove without args prints usage", async () => {
 	await t.command("remove");
 	const notice = t.rec.notifies.at(-1) ?? "";
 	assert.match(notice, /usage:.*remove/i);
+});
+
+test("gateway page: HTTP 504 beats SVG digits, stays private and retries only the original route", async () => {
+	const provider = "openai-codex-account-8", id = "gpt-6.3-astra";
+	const t = setup({ accounts: {
+		[provider]: { type: "oauth", access: "a", refresh: "r", accountId: "one" },
+		"openai-codex-account-3": { type: "oauth", access: "b", refresh: "s", accountId: "two" },
+	}, current: { provider, id }, hostCodexModels: [id, "gpt-6-luna"], omitContinueAgent: true,
+		config: { childProxy: false, transientCooldownMs: 25, pendingPollMs: 25, debugLog: true } });
+	try {
+		await t.fire("session_start");
+		await t.fire("agent_start");
+		t.beforeReq({});
+		await t.fire("after_provider_response", { status: 504, headers: {} });
+		await t.fire("after_provider_response", { request: { kind: "background", model: { provider, id } }, status: 401, headers: {} });
+		const html = '<html><svg><path d="M0.4015 1429.4"/></svg>PRIVATE_GATEWAY_DETAIL Gateway time-out</html>';
+		const message = assistantError(provider, id, html);
+		const result = await t.fire("message_end", { message });
+		assert.deepEqual(t.rec.setModels, [], "a gateway outage must not rotate credentials");
+		assert.equal(t.readState().pendingFrom, provider + "/" + id);
+		assert.equal(t.readState().exhaustedUntilByProvider?.[provider], undefined);
+		assert.equal(t.readState().invalidatedByProvider?.[provider], undefined);
+		assert.match(result?.message?.errorMessage ?? "", /HTTP 504/);
+		t.setIdle(true);
+		await t.fire("agent_end", { messages: [result.message] });
+		await wait(1100);
+		assert.equal(t.rec.sent.length, 1);
+		assert.match(t.rec.sent[0].prompt, /retrying openai-codex-account-8\/gpt-6\.3-astra/);
+		assert.doesNotMatch(JSON.stringify([t.readState(), t.rec.sent, t.rec.notifies, readDebugLog(), result]), /PRIVATE_GATEWAY_DETAIL/);
+	} finally { await t.fire("session_shutdown"); }
+});
+
+test("gateway status is single-response evidence; neither numeric substrings nor an old 5xx can route an error", async () => {
+	const provider = "anthropic", id = "claude-opus-4-8";
+	const t = setup({ current: { provider, id }, config: { childProxy: false } });
+	const fail = (error: string) => t.fire("message_end", { message: assistantError(provider, id, error) });
+	try {
+		await t.fire("session_start");
+		await t.fire("agent_start");
+		const response = (status: number) => t.fire("after_provider_response", { status, headers: {} });
+		await response(504);
+		t.beforeReq({});
+		await fail("unclassified 14018 tokens; id=b429e504f");
+		await response(502);
+		await response(200);
+		await fail("unknown error");
+		await response(504);
+		await fail("context window exceeded");
+		await fail("another unknown error");
+		await response(503);
+		await fail("This content was flagged for possible cybersecurity risk");
+		assert.deepEqual(t.rec.setModels, []);
+		assert.equal(t.readState().pendingFrom, undefined);
+		await response(504);
+		await fail("401 Unauthorized");
+		assert.equal(t.rec.setModels.length, 1, "explicit later refusal still owns the error");
+	} finally { await t.fire("session_shutdown"); }
 });
 
 test("transient overload retries the same account instead of rotating siblings", async () => {
@@ -8522,6 +8695,30 @@ test("a legacy unmanaged cooldown explains startup failover and can be reset wit
 	} finally { await t.fire("session_shutdown"); }
 });
 
+test("a final unmanaged refusal preserves the wait for a cooling compatible account only", async () => {
+	for (const enabled of [true, false]) {
+		const t = setup({
+			current: EXTERNAL_CLAUDE_MODEL,
+			accounts: { ...ONE_ACCOUNT, "claude-code": { type: "oauth", access: "c-fixture", refresh: "c-refresh" } },
+			hostModelsByProvider: { "claude-code": [EXTERNAL_CLAUDE_MODEL.id] },
+			seedCooldownsMsFromNow: { anthropic: 1000 },
+			config: { childProxy: false, autoContinue: true, resumeAfterAllAccountsRecover: enabled },
+		});
+		try {
+			await t.fire("agent_start");
+			await finishError(t, EXTERNAL_CLAUDE_MODEL.provider, EXTERNAL_CLAUDE_MODEL.id, EXTERNAL_CLAUDE_429);
+			assert.equal(Boolean(t.readState().pendingFrom), enabled);
+			assert.equal(t.readState().exhaustedUntilByProvider?.[EXTERNAL_CLAUDE_MODEL.provider], undefined);
+			if (enabled) {
+				await wait(1300);
+				assert.equal(t.ctx.model.provider, "anthropic");
+				assert.equal(t.rec.continueCalls.length, 1);
+				assert.equal(t.readState().pendingFrom, undefined);
+			}
+		} finally { await t.fire("session_shutdown"); }
+	}
+});
+
 test("an unmanaged refusal with no fallback does not arm a retry in the same task", async () => {
 	const t = externalClaudeSetup({ autoDiscover: false, fallbacks: [EXTERNAL_CLAUDE_MODEL.provider], autoContinue: true });
 	try {
@@ -9043,6 +9240,22 @@ test("ordinary Opus/Sol failover cannot promote itself into Astra or Fable", asy
 	assert.equal(t.rec.setModels.at(-1), "openai-codex-account-2/gpt-5.6-sol");
 	assert.ok(!t.rec.setModels.some((model) => /astra|fable/i.test(model)));
 	await t.fire("session_shutdown");
+});
+
+test("versioned Astra cannot silently fail over to Luna on a real authentication refusal", async () => {
+	const id = "gpt-6.3-astra", provider = "openai-codex-account-8";
+	const t = setup({ current: { provider, id }, accounts: {
+		[provider]: { type: "oauth", access: "a", refresh: "r", accountId: "one" },
+		"openai-codex-account-3": { type: "oauth", access: "b", refresh: "s", accountId: "two" },
+	}, hostCodexModels: ["gpt-6-luna"], config: { childProxy: false, preferLatestModel: false } });
+	try {
+		await t.fire("session_start");
+		await finishError(t, provider, id, "Provided authentication token is expired. Please try signing in again.");
+		assert.deepEqual(t.rec.setModels, []);
+		assert.equal(modelQualityBand(id, provider), "apex");
+		assert.equal(modelQualityBand("gpt-6.10-astra", "openai"), "apex");
+		assert.equal(modelQualityBand(id, "cursor"), undefined);
+	} finally { await t.fire("session_shutdown"); }
 });
 
 test("manually selected Astra stays apex: exact sibling first, then native Fable", async () => {
@@ -11206,6 +11419,72 @@ test("a provider that is out of credits is benched, so failover cannot land back
 	);
 });
 
+for (const reason of ["manual", "threshold"]) test(`verified recovery after 402 unlocks ${reason} compaction without a fresh user event`, async () => {
+	const model = { provider: "deepseek", id: "deepseek-flash" };
+	const t = setup({ current: model, accounts: { deepseek: { type: "api_key", key: "fixture-key" } },
+		hostModelsByProvider: { deepseek: [model.id] }, config: { childProxy: false, autoContinue: false } });
+	const compact = () => t.fire("session_before_compact", { reason,
+		preparation: { messagesToSummarize: [], firstKeptEntryId: "e1", tokensBefore: 995713 }, signal: new AbortController().signal });
+	try {
+		await t.fire("after_provider_response", { status: 402, headers: {} });
+		await finishError(t, model.provider, model.id, '402: {"message":"Insufficient Balance"}');
+		await t.fire("after_provider_response", { status: 200, headers: {} });
+		await t.fire("message_end", { message: { role: "assistant", provider: model.provider, model: model.id, stopReason: "aborted" } });
+		assert.equal((await compact())?.cancel, true, "headers or cancellation do not clear refusal");
+		await t.fire("session_compact_failed", { reason, aborted: true, interruption: "extension" });
+		await t.fire("before_agent_start", {});
+		await t.fire("message_end", { message: { role: "assistant", provider: model.provider, model: model.id,
+			stopReason: reason === "manual" ? "stop" : "toolUse", timestamp: Date.now() } });
+		assert.equal(await compact(), undefined, "working foreground account owns native compaction");
+	} finally { await t.fire("session_shutdown"); }
+});
+
+test("unknown slot 404 plus WebSocket diagnostic must not schedule a temporary same-account retry", async () => {
+	const current = { provider: "openai-codex-account-2", id: "gpt-6.3-astra" };
+	const t = setup({ current });
+	try {
+		await t.fire("after_provider_response", { status: 404, headers: {} });
+		await finishError(t, current.provider, current.id, "unknown slot\nWebSocket error");
+		assert.equal(t.readState().pendingFrom, undefined);
+		assert.deepEqual(t.rec.setModels, []);
+		assert.ok(!t.rec.notifies.some(m => /Provider retry: temporary/.test(m)));
+		assert.ok(t.rec.notifies.some(m => /rediscover/.test(m)));
+	} finally { await t.fire("session_shutdown"); }
+});
+
+for (const foreign of [false, true]) test(`late OAuth slot is routable after discovery, not after restart (foreign=${foreign})`, async () => {
+	const t = setup({ accounts: ONE_ACCOUNT, current: { provider: "anthropic", id: "claude-opus-4-8" } });
+	const port = currentSlotProxyPort();
+	const blocker = foreign ? spawn(process.execPath, ["-e", `require("node:net").createServer().listen(${port}, "127.0.0.1", () => process.stdout.write("ready"))`],
+		{ stdio: ["ignore", "pipe", "inherit"] }) : undefined;
+	const realFetch = globalThis.fetch;
+	try {
+		if (blocker) await new Promise<void>((resolve, reject) => { blocker.stdout.once("data", () => resolve()); blocker.once("exit", () => reject(new Error("port occupied"))); });
+		let sent = 0;
+		globalThis.fetch = (async (_url, init) => {
+			if (init?.method !== "POST") return new Response("{}", { status: 403 });
+			sent++;
+			assert.equal(new Headers(init.headers).get("authorization"), "Bearer c-tok-2");
+			return new Response("{}", { status: 200 });
+		}) as typeof fetch;
+		await t.fire("session_start");
+		const id = "openai-codex-account-2";
+		const url = [...t.rec.registrations].reverse().find(r => r.provider === id && r.baseUrl)?.baseUrl!;
+		assert.equal(new URL(url).hostname, "127.0.0.1");
+		assert.equal(Number(new URL(url).port) === port, !foreign);
+		const post = (token: string) => callProxy(url, "/codex/responses", { authorization: "Bearer " + token });
+		assert.equal((await post("c-tok-2")).status, 404);
+		writeFileSync(AUTH, JSON.stringify(TWO_ACCOUNTS));
+		await t.command("switch " + id);
+		assert.equal((await post("wrong")).status, 401);
+		assert.equal((await post("c-tok-2")).status, 200);
+		writeFileSync(AUTH, JSON.stringify(ONE_ACCOUNT));
+		await t.fire("before_agent_start", {});
+		assert.equal((await post("c-tok-2")).status, 404);
+		assert.equal(sent, 1);
+	} finally { globalThis.fetch = realFetch; await t.fire("session_shutdown"); blocker?.kill(); }
+});
+
 test("native model selection retries DeepSeek through both preflights despite a stale cooldown", async () => {
 	const model = { provider: "deepseek", id: "deepseek-flash" };
 	const t = setup({ current: model,
@@ -13133,6 +13412,22 @@ test("an automatic compaction carries the task on when explicitly enabled", asyn
 	assert.match(text, /[Dd]o not restart/);
 });
 
+test("a tool turn already owns the next response on hosts without pendingResponse", async () => {
+	const current = { provider: "openai-codex", id: "gpt-5.6-sol" };
+	const t = setup({ current, config: { continueAfterCompaction: true } });
+	try {
+		await t.fire("agent_start");
+		const message = { role: "assistant", provider: current.provider, model: current.id, stopReason: "toolUse" };
+		await t.fire("message_end", { message });
+		await t.fire("message_end", { message: { role: "toolResult", toolName: "read" } });
+		await fireCompact(t);
+		assert.equal(continuations(t).length, 0, "do not repeat a continuing tool loop");
+		await t.fire("message_end", { message: { ...message, stopReason: "stop" } });
+		await fireCompact(t);
+		assert.equal(continuations(t).length, 1, "a later post-turn compaction still has a continuation");
+	} finally { await t.fire("session_shutdown"); }
+});
+
 test("an automatic compaction continuation stays inside the current recovery chain", async () => {
 	const t = setup({
 		current: { provider: "openai-codex", id: "gpt-5.6-sol" },
@@ -14158,6 +14453,77 @@ test("numbered Anthropic parent and bare native streams preserve OAuth identity 
 	}
 });
 
+for (const expired of [true, false]) test(`expired numbered Codex cannot keep probing usage or the catalog with a rejected grant (local expiry=${expired})`, async () => {
+	const id = "openai-codex-account-3";
+	const t = setup({ accounts: { [id]: { type: "oauth", accountId: "fixture", access: "stale",
+		refresh: "fixture-refresh", expires: Date.now() + (expired ? -1000 : 3600_000) } }, current: { provider: id, id: "gpt-5.5" },
+		config: { autoDiscoverModels: true, showUsage: true, includeOllama: false, includeCursor: false } });
+	delete t.ctx.modelRegistry.authStorage;
+	const original = globalThis.fetch;
+	const events: string[] = [];
+	globalThis.fetch = (async (input) => {
+		if (String(input).endsWith("/oauth/token")) {
+			events.push("refresh");
+			return Response.json({ error: "invalid_grant" }, { status: 400 });
+		}
+		events.push("metadata");
+		return Response.json({}, { status: 401 });
+	}) as typeof fetch;
+	try {
+		await t.fire("session_start");
+		await t.command("accounts refresh");
+		assert.deepEqual(events, expired ? ["refresh"] : ["metadata", "refresh"],
+			"only the first refusal may exchange the rejected grant");
+		assert.ok(t.readState().invalidatedByProvider?.[id]);
+	} finally { globalThis.fetch = original; await t.fire("session_shutdown"); rmSync(MODELS, { force: true }); }
+});
+
+test("an expired proxy fallback cannot take over a prompt until it actually refreshes", async () => {
+	const a = "openai-codex-account-2", b = "openai-codex-account-3", c = "openai-codex-account-4";
+	const id = "gpt-5.5";
+	const t = setup({ current: { provider: a, id }, accounts: {
+		[a]: { type: "oauth", access: "a", refresh: "r", accountId: "one" },
+		[b]: { type: "oauth", access: "b", refresh: "s", accountId: "two", expires: Date.now() - 1000 },
+		[c]: { type: "oauth", access: "c", refresh: "t", accountId: "three" },
+	}, config: { autoDiscover: false, fallbacks: [a, b, c] } });
+	t.ctx.modelRegistry.authStorage.forceRefreshProvider = async () => ({ status: "transient", error: "unavailable" });
+	try {
+		await t.fire("session_start");
+		await finishError(t, a, id, "429 usage_limit_reached");
+		assert.deepEqual(t.rec.setModels, [c + "/" + id]);
+		assert.equal(t.readState().invalidatedByProvider?.[b], undefined);
+	} finally { await t.fire("session_shutdown"); rmSync(MODELS, { force: true }); }
+});
+
+test("expired numbered Codex refreshes once under the proxy lock before forwarding, with no private host API", async () => {
+	const id = "openai-codex-account-3";
+	const t = setup({ accounts: { [id]: { type: "oauth", accountId: "fixture", access: "stale",
+		refresh: "fixture-refresh", expires: Date.now() - 1000 } } });
+	delete t.ctx.modelRegistry.authStorage;
+	const original = globalThis.fetch;
+	const fresh = codexAccessToken("fixture", "fixture-user", "2");
+	const events: string[] = [];
+	try {
+		await t.fire("session_start");
+		const slot = JSON.parse(readFileSync(MODELS, "utf8")).providers[id];
+		const before = readFileSync(AUTH, "utf8");
+		globalThis.fetch = (async (input, init) => {
+			if (String(input).endsWith("/oauth/token")) {
+				events.push(existsSync(AUTH + ".lock") && String(init?.body).includes("fixture-refresh") ? "refresh" : "unsafe");
+				return Response.json({ access_token: fresh, refresh_token: "fixture-rotated", expires_in: 3600 });
+			}
+			events.push(new Headers(init?.headers).get("authorization") === "Bearer " + fresh &&
+				readProxyOAuthSidecar()[id]?.access === fresh ? "fresh" : "stale");
+			return Response.json({ ok: true });
+		}) as typeof fetch;
+		const request = () => callProxy(slot.baseUrl, "/codex/responses", { authorization: "Bearer " + slot.apiKey });
+		const replies = await Promise.all([request(), request()]);
+		assert.deepEqual(events, ["refresh", "fresh", "fresh"]);
+		assert.deepEqual(replies.map(r => r.status), [200, 200]);
+		assert.equal(readFileSync(AUTH, "utf8"), before);
+	} finally { globalThis.fetch = original; await t.fire("session_shutdown"); rmSync(MODELS, { force: true }); }
+});
+
 test("numbered API-key slots retain direct native publication while OAuth siblings use the proxy", async () => {
 	rmSync(MODELS, { force: true });
 	const slotId = "anthropic-account-2";
@@ -14331,6 +14697,55 @@ test("an extension-free Pi subprocess authenticates a numbered Anthropic slot an
 	}
 });
 
+test("the slot proxy distinguishes a truncated HTTP 200 from a complete response without logging payloads", async () => {
+	rmSync(MODELS, { force: true });
+	const slotId = "anthropic-account-2";
+	const t = setup({ accounts: { [slotId]: { type: "oauth", access: "sk-ant-oat01-body-fixture", refresh: "body-refresh" } } });
+	const originalFetch = globalThis.fetch;
+	try {
+		await t.fire("session_start");
+		const slot = JSON.parse(readFileSync(MODELS, "utf8")).providers[slotId];
+		for (const truncate of [false, true]) {
+			const start = readDebugLog().length;
+			let source!: ReadableStreamDefaultController<Uint8Array>;
+			globalThis.fetch = async () => new Response(new ReadableStream<Uint8Array>({
+				start(controller) { source = controller; controller.enqueue(new TextEncoder().encode("private-payload-sentinel")); },
+			}), { status: 200 });
+			const response = await originalFetch(slot.baseUrl + "/v1/messages", {
+				method: "POST", body: "{}", headers: { authorization: `Bearer ${slot.apiKey}` }, signal: AbortSignal.timeout(3_000),
+			});
+			assert.equal(response.status, 200);
+			const reader = response.body!.getReader();
+			assert.equal((await reader.read()).done, false);
+			if (truncate) {
+				source.error(new Error("private-upstream-sentinel", { cause: { code: "UND_ERR_SOCKET" } }));
+				await assert.rejects(reader.read());
+			} else {
+				source.close();
+				assert.equal((await reader.read()).done, true);
+			}
+			const events = readDebugLog().slice(start).filter(e => e.slot === slotId && e.kind.startsWith("slot_proxy_"));
+			assert.deepEqual(events.map(e => [e.kind, e.status]), [[truncate ? "slot_proxy_body_failed" : "slot_proxy_forwarded", 200]]);
+			assert.doesNotMatch(JSON.stringify(events), /private-.*-sentinel|sk-ant-oat01-body-fixture/);
+			if (truncate) assert.equal(events[0].code, "UND_ERR_SOCKET");
+		}
+		const before = readDebugLog().length;
+		globalThis.fetch = async () => { throw Object.assign(new Error("private-message-sentinel"), { code: "private-code-sentinel" }); };
+		const failure = await originalFetch(slot.baseUrl + "/v1/messages", {
+			method: "POST", body: "{}", headers: { authorization: `Bearer ${slot.apiKey}` }, signal: AbortSignal.timeout(3_000),
+		});
+		assert.equal(failure.status, 502);
+		assert.doesNotMatch(await failure.text(), /private-.*-sentinel/);
+		const events = readDebugLog().slice(before).filter(e => e.slot === slotId);
+		assert.deepEqual(events.map(e => e.kind), ["slot_proxy_upstream_failed"]);
+		assert.doesNotMatch(JSON.stringify(events), /private-.*-sentinel/);
+	} finally {
+		globalThis.fetch = originalFetch;
+		await t.fire("session_shutdown");
+		rmSync(MODELS, { force: true });
+	}
+});
+
 test("a disconnected loopback caller aborts its upstream request without a provider failure verdict", async () => {
 	rmSync(MODELS, { force: true });
 	const t = setup({ accounts: { "anthropic-account-2": { type: "oauth", access: "sk-ant-oat01-cancel-fixture", refresh: "cancel-refresh" } } });
@@ -14347,13 +14762,14 @@ test("a disconnected loopback caller aborts its upstream request without a provi
 			init.signal.addEventListener("abort", () => { cancelled(); reject(new DOMException("caller cancelled", "AbortError")); }, { once: true });
 			began();
 		})) as typeof fetch;
+		const before = readDebugLog().length;
 		const url = new URL(slot.baseUrl + "/v1/messages");
 		req = httpRequest(url, { method: "POST", headers: { authorization: `Bearer ${slot.apiKey}` } });
 		req.on("error", () => {}); req.end("{}");
 		await Promise.race([started, wait(2000).then(() => { throw new Error("proxy request did not start"); })]);
 		req.destroy();
 		await Promise.race([aborted, wait(2000).then(() => { throw new Error("upstream cancellation did not propagate"); })]);
-		assert.equal(readDebugLog().some(event => event.kind === "slot_proxy_upstream_failed" && event.reason === "caller cancelled"), false);
+		assert.deepEqual(readDebugLog().slice(before).filter(e => e.kind.startsWith("slot_proxy_")).map(e => e.kind), ["slot_proxy_caller_closed"]);
 	} finally {
 		req?.destroy();
 		globalThis.fetch = originalFetch;
@@ -14831,6 +15247,31 @@ test("an account with no balance is not asked to summarize again five seconds la
 		`an empty wallet does not refill in seconds; it was asked again: ${asked.join(", ")}`,
 	);
 	await t.fire("session_shutdown");
+});
+
+test("interrupted native checkpoint diagnostics distinguish the source and scheduled retries without provider prose", async () => {
+	const t = setup({ current: { provider: "openai-codex", id: "gpt-5.6-sol" } });
+	try {
+		const start = readDebugLog().length;
+		for (const interruption of ["escape", "deadline", "extension", undefined]) {
+			const controller = new AbortController();
+			await t.fire("session_before_compact", { reason: "threshold", preparation: {}, signal: controller.signal });
+			if (interruption === "escape" || interruption === "deadline") {
+				controller.abort(Object.assign(new Error("private-cause-sentinel"), {
+					name: interruption === "deadline" ? "CompactionTimeoutError" : "Error", source: interruption,
+				}));
+			}
+			await t.fire("session_compact_failed", { reason: "threshold", fromExtension: false, summaryRetries: 2,
+				aborted: interruption === "escape" || interruption === "extension", interruption,
+				errorMessage: interruption ? undefined : "private-cause-sentinel" });
+		}
+		const events = readDebugLog().slice(start).filter(e => ["compaction_end", "compaction_retries"].includes(e.kind));
+		assert.deepEqual(events.filter(e => e.kind === "compaction_end").map(e => [e.outcome, e.interruption]), [
+			["aborted", "escape"], ["timeout", "deadline"], ["aborted", "extension"], ["failed", undefined],
+		]);
+		assert.deepEqual(events.filter(e => e.kind === "compaction_retries").map(e => e.scheduled), [2, 2, 2, 2]);
+		assert.doesNotMatch(JSON.stringify(events), /private-cause-sentinel/);
+	} finally { await t.fire("session_shutdown"); }
 });
 
 test("issue122: only an attributable native quota refusal writes a compaction cooldown", async () => {

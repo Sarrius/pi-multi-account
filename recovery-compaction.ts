@@ -3,18 +3,10 @@ import { RECOVERY_DETAIL, type RecoveryArchive, type createRecoveryArchives } fr
 import type { RecoveryProjectionSession } from "./recovery-session.ts";
 import { destinationBudget, estimateRecoveryTokens, type RecoveryModel } from "./recovery-window.ts";
 
-/** Native supported hosts consume these fields synchronously after ALL before-
- * compaction handlers settle and immediately before appendCompaction. Accessors
- * are a final public-result fence, not a hook exception (which Pi would swallow).
- * Native lifecycle tests must keep proving this ordering on supported hosts. */
-export function guardRecoveryCommit<T extends Record<string, unknown>>(value: T, isCurrent: () => boolean): T {
-	const result = {} as T;
-	for (const key of Object.keys(value)) Object.defineProperty(result, key, { enumerable: true, get() {
-		if (!isCurrent()) throw new Error("recovery:stale_commit");
-		return value[key];
-	} });
-	return Object.freeze(result);
-}
+// Historical preparer for compatibility regression fixtures only. Not part
+// of the extension's module graph or distribution. Keep old test imports valid.
+import { recoveryProjectionKey, recoveryOutputTokenLimit } from "./recovery-guard.ts";
+export * from "./recovery-guard.ts";
 
 // These are batch limits for the text preparer only. It does not receive the
 // foreground tool loadout and need not even run on the destination account.
@@ -23,36 +15,6 @@ export function preparationBudget(model: RecoveryModel) {
 	const inputBytes = Math.min(262144, budget.requestBytes, Math.floor(model.contextWindow! * 0.7), budget.inputTokens);
 	return { inputBytes, summaryBytes: Math.min(16384, Math.max(1024, Math.floor(inputBytes / 8))) };
 }
-export function recoveryProjectionKey(session: RecoveryProjectionSession): string {
-	if (!session.buildSessionProjection) throw new Error("recovery_source:projection_unsupported");
-	return JSON.stringify([session.getSessionId(), session.getSessionFile?.(),
-		session.buildSessionProjection().entries.filter(e => e.messages.length).map(e => e.sourceEntry.id),
-		session.getBranch().filter(e => (e.type as string) === "context_edit").map(e => e.id)]);
-}
-export function recoveryOutputTokenLimit(model: { maxTokens?: number; contextWindow?: number }): number {
-	const output = Number.isSafeInteger(model.maxTokens) && model.maxTokens! > 0 ? model.maxTokens! : 16384;
-	const window = Number.isSafeInteger(model.contextWindow) && model.contextWindow! > 0 ? model.contextWindow! : 40960;
-	// Reserve substantial room for source input, transport framing and internal reasoning.
-	return Math.max(1, Math.min(output, 32768, Math.floor(window * 0.4)));
-}
-
-// More user input or an omitted failed attempt does not repair a rejected summary.
-// Pause automatic retries per summarizer for this session until a successful commit,
-// explicit /compact, or a different summarizer. An explicit manual retry bypasses this gate.
-export class RecoveryRetryGate {
-	private readonly failedKeys = new Set<string>();
-	private key(session: RecoveryProjectionSession, model: { provider: string; id: string }): string {
-		return JSON.stringify([session.getSessionId(), session.getSessionFile?.(), model.provider, model.id]);
-	}
-	paused(session: RecoveryProjectionSession, model: { provider: string; id: string }): boolean {
-		return this.failedKeys.has(this.key(session, model));
-	}
-	fail(session: RecoveryProjectionSession, model: { provider: string; id: string }): void {
-		this.failedKeys.add(this.key(session, model));
-	}
-	clear(): void { this.failedKeys.clear(); }
-}
-
 /** Keep recent user-role corrections independently of lossy rolling summaries.
  * Never present half a request, or skip a large correction to quote an older one. */
 function recentUserEvidence(source: RecoveryArchive, limit: number): string {

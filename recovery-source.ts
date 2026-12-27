@@ -15,6 +15,8 @@ export interface RecoverySourceOptions {
 	isCurrent: () => boolean;
 	maxSourceBytes: number;
 	maxReplyBytes: number;
+	/** Text frames produced directly by JSON.stringify, not raw strings. */
+	jsonFrames?: boolean;
 }
 export interface RecoverySourceItem {
 	handle: string;
@@ -29,11 +31,17 @@ export interface RecoverySourceMatch extends RecoverySourceItem {
 	excerpt: { offset: number; text: string; nextOffset: number | null; complete: boolean };
 }
 const words = /[\p{L}\p{M}\p{N}_]+(?:-[\p{L}\p{M}\p{N}_]+)*/gu;
+// Consume an entire escape as a separator: the n of a newline must
+// not join the following word. A literal backslash consumes its own
+// pair, not the next letter. Never decode or rebase citation offsets.
+const escape = /\\(?:u[0-9a-f]{4}|["\\/bfnrt])/u;
+const jsonWords = new RegExp(escape.source + "|" + words.source, words.flags);
 const normalizedWord = (text: string) => text.normalize("NFC").toLowerCase();
 const unicodeBoundary = (text: string, position: number) => position > 0 && position < text.length &&
 	/[\uD800-\uDBFF]/.test(text[position - 1]) && /[\uDC00-\uDFFF]/.test(text[position]) ? position - 1 : position;
 export function createRecoverySource(options: RecoverySourceOptions) {
 	const { scopeId, isCurrent, maxSourceBytes, maxReplyBytes } = options;
+	const sourceWords = options.jsonFrames ? jsonWords : words;
 	let closed = false;
 	const current = () => { if (closed || !isCurrent()) throw new Error("recovery_source:stale_scope"); };
 	current();
@@ -91,7 +99,8 @@ export function createRecoverySource(options: RecoverySourceOptions) {
 			for (let index = 0; index < records.length; index++) {
 				const found = new Set<string>(); let first = -1;
 				// Match original text: lowercasing the whole source can change UTF-16 offsets.
-				for (const match of records[index].text.matchAll(words)) {
+				for (const match of records[index].text.matchAll(sourceWords)) {
+					if (match[0][0] === "\\") continue;
 					const term = normalizedWord(match[0]);
 					if (wanted.has(term)) { found.add(term); if (first < 0) first = match.index; }
 				}

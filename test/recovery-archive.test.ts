@@ -13,6 +13,41 @@ function commit(session: SessionManager, archive: ReturnType<typeof createRecove
 	return captured;
 }
 
+test("archive keywords follow canonical JSON escapes without inventing letters or changing citation offsets", { skip: !supported }, () => {
+	const session = make();
+	const value = "🧾 row ".repeat(120) + "\r\nКвітень-31\tFinal\u0007BELL\nCaf\u0065\u0301";
+	const id = session.appendMessage({ role: "user", content: value, timestamp: 1 });
+	const archive = createRecoveryArchives(() => session);
+	commit(session, archive);
+	for (const restored of [false, true]) {
+		if (restored) archive.close();
+		const [hit] = archive.query("квітень-31 final bell CAFÉ").items;
+		assert.deepEqual(hit?.matchedTerms, ["квітень-31", "final", "bell", "café"]);
+		assert.equal(hit.id, id);
+		assert.equal(archive.query("nКвітень-31 tFinal u0007BELL nCafé").totalMatches, 0);
+		let raw = "", offset: number | null = 0;
+		while (offset !== null) {
+			const page = archive.read(id, offset);
+			assert.equal(page.offset, raw.length);
+			raw += page.text; offset = page.nextOffset;
+		}
+		const { excerpt } = hit;
+		assert.ok(!excerpt.complete && excerpt.offset > 0 && excerpt.text.includes("Квітень-31"));
+		assert.equal(raw.slice(excerpt.offset, excerpt.offset + excerpt.text.length), excerpt.text);
+		assert.ok(raw.includes(JSON.stringify(value).slice(1, -1)));
+	}
+});
+
+test("archive keywords distinguish literal backslashes from line breaks", { skip: !supported }, () => {
+	const session = make();
+	const literal = session.appendMessage({role: "user", content: "source\\nLine \\u0000Next", timestamp: 1});
+	const newline = session.appendMessage({role: "user", content: "source\\\nLine \u0000Next", timestamp: 2});
+	const archive = createRecoveryArchives(() => session);
+	commit(session, archive);
+	assert.deepEqual(archive.query("Line Next").items.map(x => x.id), [newline]);
+	assert.deepEqual(archive.query("nLine u0000Next").items.map(x => x.id), [literal]);
+});
+
 test("provisional source is not exposed; committed native references restore exact public evidence", { skip: !supported }, () => {
 	const session = make();
 	const id = session.appendMessage({ role: "user", content: "Original ember mapping", timestamp: 1 });

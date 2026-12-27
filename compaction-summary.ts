@@ -22,7 +22,7 @@
 export function compactionAccessFailure(error: unknown): "policy" | "access_verification" | undefined {
   const text = error instanceof Error ? error.message : typeof error === "string" ? error : "";
   if (/this content was flagged for possible cybersecurity risk/i.test(text)) return "policy";
-  if (/unable to verify daybreak(?: blue)? access/i.test(text)) return "access_verification";
+  if (/unable to verify daybreak(?: blue)? access|recovery:verification_conflict/i.test(text)) return "access_verification";
   return undefined;
 }
 

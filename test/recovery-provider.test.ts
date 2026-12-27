@@ -70,6 +70,41 @@ test("unowned custom adapters are preserved but never advertised as admitted", (
 	assert.equal(hasRecoveryAdmission(f.registry, model, f.coverage), false);
 });
 
+test("native quota timing belongs to the actual error, not the last concurrent result", async () => {
+	const f = fixture(), seen: number[] = [];
+	const base = { role: "assistant", provider: model.provider, api: model.api, model: model.id, stopReason: "error",
+		errorMessage: "You have hit your ChatGPT usage limit.", content: [] };
+	const native = { id: model.provider, getModels: () => [model], streamSimple(_m: any, _c: any, opts: any) {
+		const message = opts.message;
+		return { async result() { return message; }, async *[Symbol.asyncIterator]() {
+			yield message.stopReason === "stop" ? { type: "done", message } : { type: "error", reason: message.stopReason, error: message };
+		} };
+	} };
+	const pi = recoveryProviderAPI(f.pi, () => undefined, f.coverage, (_model, opt) => opt.public ? undefined : {
+		fetch: globalThis.fetch, check: () => opt.status, retryAt: opt.until,
+		note: (until: number, text: string) => { seen.push(until); return text + " [quota recheck: " + until + "]"; },
+	});
+	(pi.registerProvider as any)(native);
+	const send = (message: any, options: any) => f.native.get(model.provider).streamSimple(model, {}, { message, status: 429, until: 77, ...options });
+	const pair = async (stream: any, expected: any) => {
+		const events = []; for await (const event of stream) events.push(event);
+		assert.equal(events.length, 1);
+		assert.deepEqual(events[0].error ?? events[0].message, expected);
+		assert.deepEqual(await stream.result(), expected);
+	};
+	const first = send(base, { until: 11 }), second = send(base, { until: 22 });
+	await pair(second, { ...base, errorMessage: base.errorMessage + " [quota recheck: 22]" });
+	await pair(first, { ...base, errorMessage: base.errorMessage + " [quota recheck: 11]" });
+	assert.equal(base.errorMessage, "You have hit your ChatGPT usage limit.");
+	const written = seen.length;
+	for (const options of [{ public: true }, { status: 402 }, { status: undefined }, { until: undefined }]) await pair(send(base, options), base);
+	for (const change of [{ stopReason: "aborted" }, { stopReason: "stop" }, { content: [{}] }, { provider: "other" },
+		{ model: "different" }, { api: "elsewhere" }, { role: "user" }]) {
+		const msg = { ...base, ...change }; await pair(send(msg, {}), msg);
+	}
+	assert.equal(seen.length, written);
+});
+
 test("native object registration preserves auth and guards both stream methods", async () => {
 	const f = fixture(); let sent = 0;
 	const native = { id: "owned", auth: { oauth: { sentinel: true } }, getModels: () => [model],

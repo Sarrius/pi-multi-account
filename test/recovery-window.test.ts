@@ -42,22 +42,19 @@ function history() {
 	return { session, ids };
 }
 
-test("only complete older successful results are shortened; the request copy sheds foreign state and old usage", { skip: !supported }, () => {
+test("oversized requests require Pi compaction, not excerpts; the request copy sheds foreign state and old usage", { skip: !supported }, () => {
 	const { session, ids } = history();
 	const messages = session.buildSessionContext().messages;
 	const original = JSON.stringify(messages);
 	const plan = planDestination(messages, session, small, settings);
-	assert.equal(plan.kind, "excerpt");
-	if (plan.kind !== "excerpt") return;
-	assert.ok(plan.ids.includes(ids[0]) && !plan.ids.includes(ids[1]) && !plan.ids.includes(ids[2]));
-	assert.ok(!plan.ids.includes(ids.at(-1)!));
-	const request = plan.render("a".repeat(64));
+	assert.equal(plan.kind, "compact");
+	const request = copyForDestination(messages, small);
 	assert.equal(request.length, messages.length);
 	assert.equal(request.filter(m => m.role === "user").length, 2);
 	assert.ok(JSON.stringify(request).includes("v1 cancelled"));
 	assert.ok(!JSON.stringify(request).includes("private-"));
 	assert.ok(request.filter(m => m.role === "assistant").every(m => m.usage.totalTokens === 0 && m.usage.input === 0));
-	assert.ok(fitsDestination({ instructions: prefix, messages: request }, small, 48000));
+	assert.ok(!fitsDestination({ instructions: prefix, messages: request }, small, 48000));
 	assert.equal(planDestination(messages, session, large, settings).kind, "full");
 	assert.equal(JSON.stringify(messages), original);
 	const latest = [...messages, { role: "user", content: "new ".repeat(300000) }];
