@@ -32,6 +32,23 @@ function usesModernAgentContext(version: string): boolean {
 	return major > 0 || (major === 0 && minor >= 86);
 }
 
+// The suite shares one synthetic agent directory. Do not let a previous case's
+// proxy, refresh timer or compaction observer run against the next fixture.
+const openSessions = new Set<() => Promise<unknown>>();
+test.afterEach(async () => {
+	for (const shutdown of [...openSessions].reverse()) await shutdown();
+});
+
+// Provider responses are scripted by individual tests. Unscripted metadata
+// probes must never send fixture credentials outside this process's loopback.
+const nativeFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+	const url = new URL(input instanceof Request ? input.url : String(input));
+	if (url.protocol !== "http:" || url.hostname !== "127.0.0.1") throw new Error("Offline failover fixture");
+	return nativeFetch(input, { ...init, redirect: "error" });
+};
+test.after(() => { globalThis.fetch = nativeFetch; });
+
 const AGENT_DIR = mkdtempSync(join(tmpdir(), "pmacct-test-"));
 process.env.PI_CODING_AGENT_DIR = AGENT_DIR;
 // The Cursor provider lives in a separate, optional repo. Point the bridge at a directory we
@@ -775,7 +792,10 @@ function setup(opts: {
 		else process.env.PI_MULTI_ACCOUNT_INDEPENDENT_ROOTS = previousIndependentRoots;
 	}
 
+	const shutdown = (): Promise<unknown> => fire("session_shutdown");
 	const fire = async (event: string, payload: any = {}) => {
+		if (event === "session_shutdown") openSessions.delete(shutdown);
+		else if (event === "session_start") openSessions.add(shutdown);
 		// Real Pi awaits async provider registration before lifecycle delivery.
 		await initialization;
 		const handlers = events[event];
@@ -814,6 +834,7 @@ function setup(opts: {
 		}
 		return result;
 	};
+	openSessions.add(shutdown);
 	const setIdle = (value: boolean) => {
 		idle = value;
 	};
@@ -14351,8 +14372,8 @@ for (const [outcome, expectedStatus] of [
 			const response = await request();
 			assert.equal(upstream, 0, "never send stale OAuth, a placeholder or a different login");
 			assert.equal(response.status, outcome === "terminal" ? 401 : 503);
-			const failure = readDebugLog().find(e => e.kind === "slot_proxy_refresh_failed" && e.slot === id);
-			assert.equal(failure?.status, expectedStatus);
+			const failures = readDebugLog().filter(e => e.kind === "slot_proxy_refresh_failed" && e.slot === id);
+			assert.deepEqual(failures.map(e => e.status), [expectedStatus]);
 			if (outcome === "terminal") {
 				assert.match(response.body, /\/login anthropic-account-2/);
 				assert.ok(t.rec.notifies.some(message => message.includes(`/login ${id}`)));
