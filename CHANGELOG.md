@@ -4,7 +4,12 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
 ## [Unreleased]
+
+## [1.30.0] — 2026-12-27
+
+**Upgrade:** Close other Pi windows sharing this state before upgrading or downgrading. After an interrupted managed Codex summary, verify the outcome before retrying with `/compact <focus>`. A new prompt cannot authorize resending an unresolved summary. See [context recovery](docs/context-recovery.md).
 
 ### Changed
 
@@ -14,13 +19,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Opt in to a specific summarizer with `semanticSummary` on supported direct Codex SSE routes. This sends the full summary input to the authorized target, without changing the foreground model. No separate target is selected by default.
+- Check the final managed payload and preserve queued corrections, tool results and pending instructions across compaction, cancellation and session restore. Search original evidence across escaped line breaks.
 - `/multi-account reset <provider>` clears only that provider's cooldowns. The change is written under the state-file lock first and memory is updated only after that write succeeds. If another Pi process holds the lock, nothing changes and the command says so. Once the write has landed, the reset is reported as done even if the merged file contains another session's entry this build cannot read; that entry is skipped and left on disk. An unknown provider name is reported and changes nothing.
 - Cooldown notices name the provider, the cause, and the local expiry time with the remaining delay, plus the reset command.
 
 ### Fixed
 
+- Distinguish local size limits, access errors, lost responses and confirmed quota or payment refusals. Check the actual Codex stream before committing and retain retry deadlines across restarts. Keep numbered proxy summaries on their owned loopback route.
+- Preserve the requested quality tier on versioned Astra models and avoid disturbing an already selected account on an explicit switch.
 - **Numbered Anthropic OAuth on Pi 1.10.0 (#132).** Even a model selected before startup now uses the slot’s loopback URL instead of sending a placeholder to Anthropic. On Pi hosts without a public credential transaction, the proxy can refresh its own private OAuth copy under the auth lock. An expired token is not forwarded after a failed refresh. A rejected grant prompts `/login <slot>`; temporary failures do not invalidate the account.
-- **Switching from a large context to a smaller model.** Automatic failover, manual switches and session restore now size the request for the destination instead of charging its system prompt and tools against a summary batch's byte limit. Older successful tool results can use reversible excerpts with searchable originals. Stale usage no longer consumes the destination's output allowance, and a transition checkpoint does not queue a second answer behind Pi's own continuation. On hosts that reserve input during preflight, the original print-mode prompt stays attached to its run.
+- **Switching from a large context to a smaller model.** Automatic failover, manual switches and session restore now size the request for the destination instead of charging its system prompt and tools against a summary batch's byte limit. Use Pi’s own chronological summary updates rather than local index checkpoints or silent tool-result substitution. Keep available original evidence searchable. Stale usage no longer consumes the destination's output allowance, and a transition checkpoint does not queue a second answer behind Pi's own continuation. On hosts that reserve input during preflight, the original print-mode prompt stays attached to its run.
 - **Pi 1.7 / 1.8 host compatibility in Antigravity streams.** Adapt to `@earendil-works/pi-ai` 1.7+ passing `Model` (instead of `model.id`) to `supportsGoogleStrictToolSampling` and returning `"xhigh"` from `resolveGoogleThinkingLevel` (clamping token-budget models to `"high"`), while preserving compatibility with Pi 0.85.1–1.6.0. Added Pi `1.7.0` and `1.8.0` to the CI host-compatibility matrix and grouped `@earendil-works/*` in Dependabot so SDK packages update together.
 
 ## [1.29.0] — 2026-11-24

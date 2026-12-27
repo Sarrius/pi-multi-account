@@ -1,3 +1,4 @@
+import { proxyFamilyFor } from "./slot-proxy.ts";
 import { comparePriority } from "./provider-priority.ts";
 
 export interface RouteModelRef {
@@ -83,7 +84,11 @@ export interface RankAutomaticRouteOptions {
 
 function matches(text: string, patterns: readonly string[]): boolean {
 	const lower = text.toLowerCase();
-	return patterns.some((pattern) => pattern.length > 0 && lower.includes(pattern.toLowerCase()));
+	return patterns.some((pattern) => {
+		if (!pattern || !lower.includes(pattern.toLowerCase())) return false;
+		// A bare status pattern is not a substring of a token count, request id or decimal.
+		return !/^[45]\d{2}$/.test(pattern) || new RegExp(`(?<![a-z0-9.])${pattern}(?![a-z0-9]|\\.\\d)`).test(lower);
+	});
 }
 
 function sameRoute(left: RouteModelRef, right: RouteModelRef): boolean {
@@ -103,6 +108,20 @@ function isCursorStall(provider: string, text: string): boolean {
 	);
 }
 
+/** Keep only the HTTP envelope, never codes, CSS or user data from an HTML response. */
+export function htmlErrorSummary(text: string, status?: number): string | undefined {
+	const page = /^\s*(?:(?:HTTP(?:\/\d(?:\.\d)?)?\s+)?([45]\d\d)\b[^<\n]{0,80}\s*)?<(?:!doctype\s+html|html)\b/i.exec(text);
+	if (!page) return undefined;
+	const code = page[1] ?? status;
+	return code ? `HTTP ${code} (HTML error page)` : "Provider returned an HTML error page";
+}
+
+/** The local HTTP proxy may follow a failed WebSocket upgrade. Its 404 is
+ * definitive, even when Pi adds the earlier transport diagnostic. */
+export function isUnknownProxySlot(provider: string, text: string): boolean {
+	return !!proxyFamilyFor(provider) && /^(?:404[: ]+)?unknown slot(?:\r?\nWebSocket error)?$/i.test(text.trim());
+}
+
 export function classifyRouteAttempt(
 	attempt: RouteAttemptFact,
 	patterns: RouteFailurePatterns,
@@ -110,11 +129,18 @@ export function classifyRouteAttempt(
 	if (attempt.stopReason === "route_unavailable") return "route_unavailable";
 	if (attempt.stopReason === "aborted") return "aborted";
 	if (attempt.stopReason !== "error") return "success";
-	const text = attempt.errorMessage?.trim() ?? "";
+	const raw = attempt.errorMessage?.trim() ?? "";
+	const text = htmlErrorSummary(raw, attempt.response?.status) ?? raw;
+	if (isUnknownProxySlot(attempt.model.provider, text)) return "unhandled";
 	if (matches(text, patterns.contextOverflow)) return "context_overflow";
-	if (text && matches(text, patterns.ignore)) return "unhandled";
+	if (matches(text, patterns.ignore) || /this content was flagged for possible cybersecurity risk/i.test(text)) return "unhandled";
+	// An observed server failure does not say anything about the account's grants or quota.
+	if (attempt.response && attempt.response.status >= 500 && attempt.response.status < 600) return "transient";
 	if (attempt.response?.status === 401 || matches(text, patterns.auth)) return "auth";
 	if (
+		// Some adapters omit onResponse for a rejected request and supply only
+		// the final HTTP error. Do not infer a limit from arbitrary body text.
+		(!attempt.response && /^(?:Error:\s*)?(?:HTTP(?:\/\d(?:\.\d)?)?\s+)?402\b/i.test(text)) ||
 		attempt.response?.status === 402 ||
 		attempt.response?.status === 403 ||
 		attempt.response?.status === 429 ||
@@ -124,7 +150,6 @@ export function classifyRouteAttempt(
 	}
 	if (matches(text, patterns.model)) return "model";
 	if (isCursorStall(attempt.model.provider, text)) return "cursor_stall";
-	if (attempt.response && attempt.response.status >= 500) return "transient";
 	if (matches(text, patterns.transient)) return "transient";
 	return "unhandled";
 }

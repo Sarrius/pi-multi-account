@@ -68,10 +68,11 @@ export function createRecoveryArchives(getSession: () => RecoveryProjectionSessi
 		return { source, descriptor: d };
 	};
 	return {
-		capture() {
+		verify(archiveId: string) { open(archiveId); },
+		capture(inspect?: Parameters<typeof captureRecoverySource>[2]) {
 			const session = getSession(), leafId = session.getLeafId();
 			if (!leafId) throw new Error("recovery_archive:empty_branch");
-			const source = captureRecoverySource(getSession, limits);
+			const source = captureRecoverySource(getSession, limits, inspect);
 			const base = { version: 1 as const, sessionId: session.getSessionId(), fileHash: fileHash(session), leafId, sourceHash: hash(metadata(source)) };
 			const descriptor = { ...base, archiveId: hash(base) };
 			// Provisional views are not exposed by open(): only committed descriptors are.

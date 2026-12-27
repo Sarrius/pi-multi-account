@@ -40,6 +40,9 @@ export type UsageSnapshot = {
 	 * during bounded retry backoff. Undefined means that no verdict was reported.
 	 */
 	serviceable?: boolean;
+	/** Optional raw Codex body check for pressure only, never a quota grant. */
+	pressureWindows?: 1 | 2;
+	pressureSince?: number;
 	primary?: UsageWindow;
 	secondary?: UsageWindow;
 	/**
@@ -141,6 +144,36 @@ export function usageFamily(provider: string): UsageFamily | undefined {
 	return undefined;
 }
 
+// Normal usage parsing intentionally accepts missing windows and clamps
+// percentages. That loses evidence needed for optional work suggestions.
+// Keep the ordinary availability verdict; never promote it from headers.
+function pressureWindows(source: Record<string, any>, fetchedAt: number): 1 | 2 | undefined {
+	const limit = source.rate_limit;
+	if (limit?.allowed !== true || ("limit_reached" in limit && limit.limit_reached !== false) ||
+		Object.keys(limit).some(key => key.endsWith("_window") && key !== "primary_window" && key !== "secondary_window") ||
+		(source.additional_rate_limits !== undefined &&
+			(!Array.isArray(source.additional_rate_limits) || source.additional_rate_limits.length))) return;
+	const valid = (w: unknown, fallbackSeconds: number) => {
+		if (!w || typeof w !== "object" || Array.isArray(w)) return false;
+		const entry = record(w);
+		if (("used_percent" in entry) === ("utilization" in entry) ||
+			("reset_at" in entry) === ("resets_at" in entry)) return false;
+		const used = entry.used_percent ?? entry.utilization;
+		const reset = entry.reset_at ?? entry.resets_at;
+		const duration = "limit_window_seconds" in entry ? entry.limit_window_seconds : fallbackSeconds;
+		const at = Number.isSafeInteger(reset) ? epochMs(reset) : undefined;
+		if (at === undefined || !Number.isSafeInteger(at) || at <= fetchedAt || !Number.isSafeInteger(duration) ||
+			!Number.isSafeInteger(duration * 1000) || duration <= 0 || at - fetchedAt > duration * 1000 + 1000) return false;
+		const left = entry.reset_after_seconds;
+		if ("reset_after_seconds" in entry && (!Number.isSafeInteger(left) || left <= 0 || left > duration ||
+			Math.abs(at - fetchedAt - left * 1000) > 1000)) return false;
+		return Number.isFinite(used) && used >= 0 && used < 100;
+	};
+	if (!valid(limit.primary_window, 18000)) return;
+	if (!("secondary_window" in limit)) return 1;
+	return valid(limit.secondary_window, 604800) ? 2 : undefined;
+}
+
 export function parseCodexUsageBody(
 	provider: string,
 	body: unknown,
@@ -154,9 +187,11 @@ export function parseCodexUsageBody(
 	if (!primary && !secondary && typeof rateLimit.allowed !== "boolean" &&
 		typeof rateLimit.limit_reached !== "boolean") return undefined;
 	const credits = record(source.credits);
+	const checked = process.env.PI_ADAPTIVE_POOLS === "1" ? pressureWindows(source, fetchedAt) : undefined;
 	return {
 		provider,
 		family: "codex",
+		...(checked ? { pressureWindows: checked, pressureSince: fetchedAt } : {}),
 		fetchedAt,
 		credentialHash,
 		plan: typeof source.plan_type === "string" ? source.plan_type : undefined,
@@ -1301,6 +1336,7 @@ export async function fetchUsageSnapshot(
 	}
 
 	try {
+		const started = Date.now();
 		const response = await (options.fetchImpl ?? fetch)(url, {
 			method: "GET",
 			headers,
@@ -1315,6 +1351,19 @@ export async function fetchUsageSnapshot(
 				? parseCodexUsageBody(provider, body, Date.now(), options.credentialHash)
 				: parseAnthropicUsageBody(provider, body, Date.now(), options.credentialHash);
 		if (!snapshot) throw new UsageFetchError(`${provider} usage endpoint returned no 5h/7d windows`);
+		if (snapshot.pressureWindows) {
+			// An HTTP success is not sufficient for optional work advice. Keep
+			// the ordinary receipt time and TTL untouched, even on a veto.
+			const account = record(body).account_id;
+			if (response.status === 200 && response.url === url && response.redirected === false &&
+				started <= snapshot.fetchedAt && snapshot.fetchedAt - started <= 5000 &&
+				(account === undefined || (typeof account === "string" && !!account && account === credential.accountId))) {
+				snapshot.pressureSince = started;
+			} else {
+				delete snapshot.pressureSince;
+				delete snapshot.pressureWindows;
+			}
+		}
 		return snapshot;
 	} catch (error) {
 		if (error instanceof UsageFetchError) throw error;

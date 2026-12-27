@@ -32,6 +32,38 @@ test("config transactions merge against the latest disk object and publish priva
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("adaptive veto reads the published refusal without adopting preferences or granting capacity", async () => {
+  const { sharedRouteVeto } = await import("../state-file-transaction.ts");
+  const dir = mkdtempSync(join(tmpdir(), "multi-veto-")), path = join(dir, "state.json");
+  const read = () => sharedRouteVeto(path, 5, 1000);
+  try {
+    const first = read();
+    assert.equal(first("a", "m"), false);
+    assert.deepEqual(readdirSync(dir), []);
+    const state = { stateVersion: 5, lastUserModel: { provider: "ignored" },
+      exhaustedUntilByProvider: { a: 2000, b: 1000 }, balanceUntilByProvider: { a: 2000, b: 2000, c: 2000 },
+      limitRefusalByProvider: { d: { observedAt: 995, retryAt: 1001 }, e: { observedAt: 1, retryAt: 1000, reportedUntil: 4000 } },
+      exhaustedUntilByModel: { "f/m": 1002 }, invalidatedByProvider: { g: { at: 99, tokenHash: "fixture", reason: "invalid" } } };
+    mutateStateFile(path, () => state);
+    const before = readFileSync(path), veto = read();
+    assert.equal(first("a", "m"), false, "selection views are snapshots; dispatch must re-read");
+    for (const p of ["a", "d", "f", "g"]) assert.equal(veto(p, "m"), true, p);
+    for (const p of ["b", "c", "e", "h"]) assert.equal(veto(p, "m"), false, p);
+    assert.equal(veto("f", "other"), false);
+    assert.deepEqual(readFileSync(path), before);
+    for (const raw of ["{", "null", "[]", "{}", '{"stateVersion":4}', '{"stateVersion":5,"exhaustedUntilByProvider":[]}',
+      '{"stateVersion":5,"limitRefusalByProvider":{"d":{"observedAt":10,"retryAt":9}}}',
+      '{"stateVersion":5,"exhaustedUntilByModel":{"b/m":"later"}}']) {
+      writeFileSync(path, raw);
+      assert.equal(read()("h", "m"), true, raw);
+      assert.equal(readFileSync(path, "utf8"), raw);
+    }
+    mutateStateFile(path, () => ({ stateVersion: 5 }));
+    assert.equal(read()("a", "m"), false);
+    assert.deepEqual(readdirSync(dir), ["state.json"]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("shared state preserves other sessions' cooldowns and deliberate local clearing", () => {
   const base: { exhaustedUntilByProvider: Record<string, number> } = { exhaustedUntilByProvider: { a: 1, b: 2 } };
   const local = { exhaustedUntilByProvider: { a: 1, c: 3 } };
@@ -41,6 +73,17 @@ test("shared state preserves other sessions' cooldowns and deliberate local clea
   assert.equal(mergeStateDeltas(before,
     { usageByProvider: { a: { credentialHash: "same", fetchedAt: 2 } } },
     { usageByProvider: { a: { credentialHash: "same", fetchedAt: 3 } } }).usageByProvider.a.fetchedAt, 3);
+});
+
+test("summary payment evidence uses the same compare-and-clear as its ordinary cooldown", () => {
+  const view = (a: number) => ({ exhaustedUntilByProvider: { a }, balanceUntilByProvider: { a } });
+  const clear = { exhaustedUntilByProvider: {}, balanceUntilByProvider: {} };
+  for (const edit of [clear, view(2)]) {
+    const merged = mergeStateDeltas(view(1), edit, view(3));
+    assert.deepEqual(merged.exhaustedUntilByProvider, { a: 3 });
+    assert.deepEqual(merged.balanceUntilByProvider, { a: 3 });
+  }
+  assert.deepEqual(mergeStateDeltas(view(1), clear, view(1)).balanceUntilByProvider, {});
 });
 
 test("quota QA: stale clearing cannot erase a newer sibling refusal or cooldown", () => {
