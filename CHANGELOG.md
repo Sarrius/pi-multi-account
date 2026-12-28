@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.30.1] — 2026-12-28
+
+### Fixed
+
+- Reduce unnecessary Codex compactions after a handoff or checkpoint. Reuse measured input usage only for an unchanged prefix, checking the journal, extension output and final request separately. The final payload still has to fit.
+- Bound automatic managed Codex summarization to four minutes across parts and retries. Combine a split turn with its history when both safely fit. After an interrupted request with an unknown outcome, check the previous attempt before using `/compact <focus>` to request a new summary.
+- Let Pi finish its own transient retries before scheduling recovery on hosts with session projections. Count the failed batch once. Cancel stale retries on Esc during backoff, new input or branch changes; do not insert a fake user message.
+- With automatic recovery enabled, stop a stalled numbered Codex proxy response after a partial tool call stops progressing. This does not time out tool execution or retry the tool itself. See [context recovery](docs/context-recovery.md).
+
 ## [1.30.0] — 2026-12-27
 
 **Upgrade:** Close other Pi windows sharing this state before upgrading or downgrading. After an interrupted managed Codex summary, verify the outcome before retrying with `/compact <focus>`. A new prompt cannot authorize resending an unresolved summary. See [context recovery](docs/context-recovery.md).

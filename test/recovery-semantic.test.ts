@@ -23,20 +23,21 @@ const api = "openai-codex-responses" as const;
 const put = (name: string, data: any) => writeFileSync(join(dir, name), JSON.stringify(data));
 after(() => rmSync(dir, { recursive: true, force: true }));
 
-for (const mode of ["image_manual", "image_threshold", "image_overflow", "image_wide", "late_summary", "late_refusal", "budget_gate", "replay_manual", "replay_threshold", "replay_overflow", "ordinary", "native_host", "large_alternative", "context_retry", "split_retry", "payload_retry", "quota", "no_rotation", "all_refused", "late_length", "policy", "timeout", "retry_unchanged", "old_index", "revoked_index"] as const)
+for (const mode of ["image_manual", "image_threshold", "image_overflow", "image_wide", "late_summary", "late_refusal", "budget_gate", "replay_manual", "replay_threshold", "replay_overflow", "replay_join", "replay_deadline", "ordinary", "native_host", "large_alternative", "context_retry", "split_retry", "payload_retry", "quota", "no_rotation", "all_refused", "late_length", "policy", "timeout", "retry_unchanged", "old_index", "revoked_index"] as const)
 	test(`Pi /compact: ${mode}`, { skip: !supported }, async () => {
 		const images = mode.startsWith("image_");
 		const wide = mode === "image_wide";
 		const late = mode === "late_summary" || mode === "late_refusal" || mode === "budget_gate";
 		const replay = images || late || mode.startsWith("replay_");
-		const reason = late || wide ? "threshold" : mode.slice(mode.indexOf("_") + 1);
+		const automatic = mode === "replay_join" || mode === "replay_deadline";
+		const reason = late || wide || automatic ? "threshold" : mode.slice(mode.indexOf("_") + 1);
 		const pngs = [181972, 380604].map(n => ({ type: "image" as const, mimeType: "image/png", data: "iVBORw0KGgoA" + "A".repeat(n - 12) }));
 		const large = ["large_alternative", "no_rotation", "late_length", "policy", "timeout", "retry_unchanged"].includes(mode);
 		const indexed = mode === "old_index" || mode === "revoked_index";
 		const refused = ["all_refused", "policy", "late_length", "timeout", "retry_unchanged", "revoked_index"].includes(mode);
 		const providers = ["openai-codex-account-2", "openai-codex-account-3"];
 		const models = providers.map((provider, i) => ({ provider, id: "gpt-6-sol", name: provider, api, cost,
-			baseUrl: "http://127.0.0.1:1", reasoning: false, input: images ? ["text" as const, "image" as const] : ["text" as const],
+			baseUrl: automatic ? "https://chatgpt.com/backend-api" : "http://127.0.0.1:1", reasoning: false, input: images ? ["text" as const, "image" as const] : ["text" as const],
 			contextWindow: i && mode !== "late_length" ? 1000000 : images ? 272000 : 200000, maxTokens: wide ? 128000 : 32768 }));
 		put("models.json", { providers: Object.fromEntries(models.map(m => [m.provider, { modelOverrides: { [m.id]: { contextWindow: m.contextWindow } } }])) });
 		put("auth.json", Object.fromEntries(providers.map((p, i) => [p, { type: "oauth", access: `mock-${i}`, refresh: `unused-${i}`, accountId: `owned-${i}`, expires: 4102444800000 }])));
@@ -72,14 +73,14 @@ for (const mode of ["image_manual", "image_threshold", "image_overflow", "image_
 			for (let i = 0; i < 8; i++) {
 				const id = `batch-${i}`, totalTokens = reason === "threshold" ? (images ? 225000 : 170000) : 200;
 				const last = i === 7;
-				const signature = wide ? 37000 : last && images ? 4350 : last && mode === "budget_gate" ? 435000 : 95000;
+				const signature = mode === "replay_join" ? 15000 : wide ? 37000 : last && images ? 4350 : last && mode === "budget_gate" ? 435000 : 95000;
 				manager.appendMessage({ role: "assistant", api, provider: providers[0], model: models[0].id, timestamp: 101 + i * 2,
 					usage: { ...usage, input: totalTokens - 1, totalTokens }, stopReason: "toolUse", content: [
 						{ type: "thinking", thinking: "NOT_SUMMARY_TEXT", thinkingSignature: JSON.stringify({ type: "reasoning", encrypted_content: "x".repeat(signature) }) },
 						{ type: "toolCall", name: "read", id, arguments: { path: `log-${i}` } },
 					] });
 				const rid = manager.appendMessage({ role: "toolResult", toolCallId: id, toolName: "read", timestamp: 102 + i * 2,
-					isError: false, content: [{ type: "text", text: i ? `RESULT_${i}` : "EDITED_OUT" }, ...(images && last ? pngs : [])] });
+					isError: false, content: [{ type: "text", text: i ? `RESULT_${i}` + (mode === "replay_join" ? "b".repeat(27000) : "") : "EDITED_OUT" }, ...(images && last ? pngs : [])] });
 				if (!i) (manager as any).appendContextEdit(rid, { content: "RESULT_0" });
 			}
 			if (!images && mode !== "budget_gate") manager.appendMessage({ role: "user", content: "CANCEL_PREVIOUS", timestamp: 130 });
@@ -96,6 +97,12 @@ for (const mode of ["image_manual", "image_threshold", "image_overflow", "image_
 		const foreground: string[] = [], refusals: string[] = [], reasons: string[] = [];
 		const generated = (i: number) => `PI_GENERATED_${i}` + (i === 100 ? "" : images ? "x".repeat(17500) : late && i <= 2 ? "界".repeat(23000) : "");
 		let guarded = 0;
+		const schedule = globalThis.setTimeout;
+		const deadlines: (() => void)[] = [];
+		if (mode === "replay_deadline") globalThis.setTimeout = ((fn: () => void, ms: number, ...args: any[]) => {
+			if (ms === 240000) deadlines.push(fn);
+			return schedule(fn, ms, ...args);
+		}) as typeof setTimeout;
 		const response = (model: any, i: number, error?: string) => {
 			const s = createAssistantMessageEventStream();
 			const msg: any = { role: "assistant", api, provider: model.provider, model: model.id, timestamp: Date.now(), usage,
@@ -126,6 +133,10 @@ for (const mode of ["image_manual", "image_threshold", "image_overflow", "image_
 				const slot = providers.indexOf(model.provider);
 				if (await summaryTransport(model, opts, final ?? payload, `mock-${slot}`, `owned-${slot}`, generated(requests.length), error,
 					mode === "late_length" && requests.length > 1)) guarded++;
+				if (mode === "replay_deadline" && deadlines.length && requests.length === 2) {
+					deadlines[0](); // after the POST, before the adapter settles
+					await new Promise(resolve => schedule(resolve, 35));
+				}
 				return response(model, requests.length, error);
 			});
 			if (replay) void call.catch(e => refusals.push(String(e)));
@@ -158,6 +169,23 @@ for (const mode of ["image_manual", "image_threshold", "image_overflow", "image_
 				await session.waitForIdle();
 				const saved = manager.getBranch().filter(e => e.type === "compaction");
 				if (!manual && process.env.PI_REQUIRE_REQUEST_BUDGET === "1") assert.ok(budgetChecked);
+				if (mode === "replay_deadline") {
+					await new Promise(resolve => schedule(resolve, 75));
+					assert.equal(deadlines.length, 1, "a second stream must not restart the operation budget");
+					assert.equal(guarded, 2);
+					assert.equal(requests.length, 2);
+					assert.equal(foreground.length, 0);
+					assert.equal(manager.getBranch().filter(e => e.type === "compaction").length, 0);
+					assert.ok(manager.getBranch().some(e => e.type === "custom" && e.customType === "multi-account:summary-flight:v1"));
+					assert.match(readFileSync(join(dir, "provider-failover-debug.log"), "utf8"), /recovery:summary_timeout/);
+					return;
+				}
+				if (mode === "replay_join") {
+					assert.equal(requests.length, 1, "one Pi synthesis for both sides of a fitting split");
+					assert.equal(guarded, 1);
+					assert.ok(requests[0].text.indexOf("OWNER_RULE_0:") >= 0 && requests[0].text.indexOf("OWNER_RULE_0:") < requests[0].text.indexOf("BATCH_TASK"));
+					assert.match(requests[0].text, /unfinished turn/);
+				}
 				if (mode === "late_refusal" || mode === "budget_gate") {
 					assert.deepEqual(reasons, budgetChecked ? ["threshold"] : ["threshold", "overflow"]);
 					if (budgetChecked) {
@@ -200,7 +228,8 @@ for (const mode of ["image_manual", "image_threshold", "image_overflow", "image_
 					assert.equal(wire.input.flatMap((m: any) => m.output ?? []).filter((b: any) => b.type === "input_image").length, 2);
 					return;
 				}
-				assert.notEqual(saved[0].firstKeptEntryId, preparation.firstKeptEntryId);
+				if (automatic) assert.equal(saved[0].firstKeptEntryId, preparation.firstKeptEntryId);
+				else assert.notEqual(saved[0].firstKeptEntryId, preparation.firstKeptEntryId);
 				if (mode === "late_summary") {
 					assert.equal(requests.length, 3);
 					assert.ok(requests[2].text.includes("<previous-summary>\nPI_GENERATED_1") && requests[2].text.includes("PI_GENERATED_2"));
@@ -290,6 +319,7 @@ for (const mode of ["image_manual", "image_threshold", "image_overflow", "image_
 		} finally {
 			if (session) { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); session.dispose(); }
 			if (original) registerApiProvider(original);
+			globalThis.setTimeout = schedule;
 			globalThis.fetch = realFetch;
 		}
 	});

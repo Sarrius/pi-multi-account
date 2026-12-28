@@ -55,6 +55,19 @@ export function summaryFits(shape: ReturnType<typeof summaryShape>, model: Recov
 	return shape.every(s => s.tokens + 2048 <= budget.inputTokens * scale && s.bytes + 6144 <= budget.requestBytes * scale);
 }
 
+// A fitting automatic checkpoint can use Pi's native whole-history update
+// rather than two serial completions. Only change the synthesis input; Pi's
+// original retained boundary, previous summary and file inventory survive.
+export function joinedThreshold(p: Preparation, model: RecoveryModel) {
+	if (!p.isSplitTurn || !p.messagesToSummarize.length || !p.turnPrefixMessages.length) return;
+	const focus = "This checkpoint ends inside an unfinished turn. Preserve the latest user request and corrections, " +
+		"completed actions, pending results and uncertainties. End with a separate **Turn Context (split turn):** section " +
+		"covering the unfinished turn, its progress and what remains. Do not continue the task.";
+	const preparation = { ...p, isSplitTurn: false, turnPrefixMessages: [],
+		messagesToSummarize: [...p.messagesToSummarize, ...p.turnPrefixMessages] };
+	if (summaryFits(summaryShape(preparation, focus), model)) return { preparation, focus };
+}
+
 // Reduce from the actual refused request, not the advertised window or
 // the unrelated (often tiny) prefix of a split turn.
 export function smallerBatchScale(rejectedTokens: number, model: RecoveryModel) {
