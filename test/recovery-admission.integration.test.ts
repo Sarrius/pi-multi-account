@@ -111,21 +111,33 @@ test("ordinary view is confined to the actual managed run and cannot be borrowed
 	assert.equal(handoff.bind(model, { sessionId: foreign.sessionManager.getSessionId(), signal: fresh.signal }), undefined);
 });
 
-for (const mode of ["plain", "goal", "small", "steer", "followUp", "escape", "abort", "veto", "disabled"] as const) {
+for (const mode of ["plain", "goal", "small", "warm", "filtered", "steer", "followUp", "escape", "abort", "veto", "disabled", "repair", "reopen", "fits-open"] as const) {
 	test(`resumed same route: ${mode}`, { timeout: 15000, skip: process.env.PI_REQUIRE_REQUEST_BUDGET !== "1" ||
-		(mode === "goal" && !goalEntry) }, async () => {
+		(mode === "goal" && !goalEntry) || ((mode === "repair" || mode === "reopen") && (!!alternate || !goalEntry)) ||
+		(mode === "fits-open" && !!alternate) }, async () => {
+		const repair = mode === "repair" || mode === "reopen";
+		const withGoal = mode === "goal" || repair;
+		const small = mode === "small" || mode === "fits-open";
+		const route = repair || mode === "fits-open" ? { ...model, baseUrl: "https://chatgpt.com/backend-api" } : model;
+		const warm = mode === "warm" || mode === "filtered";
 		const seed = SessionManager.create(dir, join(dir, "sessions"));
 		seed.appendMessage({ role: "user", content: "Earlier rule", timestamp: 1 });
 		const anchor = seed.appendCustomEntry("test-anchor", {});
 		const archives = createRecoveryArchives(() => seed);
 		seed.appendCompaction("PRESERVE_RULE", anchor, 90000, { [RECOVERY_DETAIL]: archives.capture().descriptor }, true);
 		archives.close();
-		for (let i = 0; i < (mode === "small" ? 1 : 16); i++) {
+		for (let i = 0; i < (small ? 1 : warm ? 9 : 16); i++) {
 			seed.appendMessage({ role: "user", content: "OLD_" + i + ": " + "a".repeat(12000), timestamp: Date.now() });
 			seed.appendMessage({ role: "assistant", api, provider, model: id, timestamp: Date.now(), usage, stopReason: "stop",
 				content: [{ type: "thinking", thinking: "NOT_PUBLIC", thinkingSignature: "q".repeat(12000) }, { type: "text", text: "DONE" }] });
 		}
-		const manager = SessionManager.open(seed.getSessionFile()!);
+		if (mode === "filtered") seed.appendCustomMessageEntry("fixture-rpc", "LOCAL_ONLY", false);
+		const { delayRoute } = await import("../recovery-guard.ts");
+		const { flightType, openAttempt } = await import("../summary-role.ts");
+		const { semanticKey } = await import("../recovery-semantic.ts");
+		if (mode === "fits-open") seed.appendCustomEntry(flightType, { route: delayRoute(route) });
+		let manager = SessionManager.open(seed.getSessionFile()!);
+		const open = () => openAttempt(manager.getBranch(), semanticKey);
 		const start = manager.getBranch().length;
 		const settings = SettingsManager.inMemory({ packages: [], compaction: { enabled: mode !== "disabled", reserveTokens: 32000, keepRecentTokens: 12000 },
 			retry: { enabled: false }, ...({ cacheWarming: "off" } as Record<string, unknown>) });
@@ -141,9 +153,11 @@ for (const mode of ["plain", "goal", "small", "steer", "followUp", "escape", "ab
 			queueMicrotask(async () => {
 				const msg: any = { role: "assistant", api, provider: m.provider, model: id, timestamp: Date.now(), usage, stopReason: "stop", content: [] };
 				try {
-					const payload = { model: m.id, messages: context.messages, tools: context.tools, max_output_tokens: options.maxTokens ?? m.maxTokens };
+					const shape = warm ? { input: context.messages.map(({ role, content }: any) => ({ role, content })) } : { messages: context.messages };
+					const payload = { model: m.id, ...shape, tools: context.tools, max_output_tokens: options.maxTokens ?? m.maxTokens };
 					const final = await options.onPayload?.(payload, m) ?? payload;
-					assert.ok(fitsDestination(final, m), JSON.stringify({ provider: m.provider, api: m.api, window: m.contextWindow, max: m.maxTokens,
+					if (warm && foreground.length === 2) assert.ok(!fitsDestination(final, m), "without a measurement the last payload would be refused");
+					else assert.ok(fitsDestination(final, m), JSON.stringify({ provider: m.provider, api: m.api, window: m.contextWindow, max: m.maxTokens,
 						cap: final.max_output_tokens, bytes: JSON.stringify(final).length, summaries: summaries.length, foreground: foreground.length, events }));
 					const body = JSON.stringify(final);
 					if (body.includes("You are a context summarization assistant")) {
@@ -164,7 +178,7 @@ for (const mode of ["plain", "goal", "small", "steer", "followUp", "escape", "ab
 							} finally { globalThis.fetch = off; }
 						}
 						summaries.push(body);
-						if (mode === "escape") session.abortCompaction();
+						if (mode === "escape" || (repair && summaries.length === 1)) session.abortCompaction();
 						if (mode === "abort") void session.abort();
 						msg.content = [{ type: "text", text: "NEW_SUMMARY PRESERVE_RULE" }];
 						if (alternate) {
@@ -176,7 +190,11 @@ for (const mode of ["plain", "goal", "small", "steer", "followUp", "escape", "ab
 						assert.equal(m.provider, provider);
 						foreground.push(body);
 						const active = goal();
-						if (mode === "goal" && active?.status === "active" && foreground.length === 1) {
+						if (warm && foreground.length < 3) {
+							msg.stopReason = "toolUse";
+							msg.usage = { ...usage, input: 15000, cacheRead: 27000, totalTokens: 42001 };
+							msg.content = [{ type: "toolCall", id: `page-${foreground.length}`, name: "page", arguments: {} }];
+						} else if (withGoal && active?.status === "active" && foreground.length === 1) {
 							msg.stopReason = "toolUse";
 							msg.content = [{ type: "toolCall", id: "test-only", name: "goal_complete", arguments: { goal_id: active.id, summary: "Synthetic success" } }];
 						} else msg.content = [{ type: "text", text: "OK" }];
@@ -189,33 +207,82 @@ for (const mode of ["plain", "goal", "small", "steer", "followUp", "escape", "ab
 		}
 		try {
 			registerApiProvider({ api, stream, streamSimple: stream } as any);
-			const loader = new DefaultResourceLoader({ cwd: dir, agentDir: dir, settingsManager: settings, noExtensions: true,
-				noSkills: true, noPromptTemplates: true, noContextFiles: true, additionalExtensionPaths: mode === "goal" ? [resolve(goalEntry!)] : [],
-				extensionFactories: [(pi: any) => {
-					pi.on("session_start", (_: any, ctx: any) => {
-						for (const p of providers) ctx.modelRegistry.registerProvider(p,
-							{ ...ctx.modelRegistry.getRegisteredProviderConfig(p), apiKey: "offline-fixture", models: [{ ...model, provider: p }] });
-					});
-					pi.on("session_before_compact", (e: any) => {
-						if (e.requestAdmission) admissions++;
-						if (mode === "veto") return { cancel: true };
-					});
-					pi.on("input", async (e: any) => { if (e.text === "LATE_DIRECTION") await new Promise(r => setTimeout(r, 20)); });
-				}, async pi => { await multiAccount(pi); }] });
-			await loader.reload();
-			const made = await createAgentSession({ cwd: dir, agentDir: dir, settingsManager: settings, sessionManager: manager,
-				resourceLoader: loader, model, thinkingLevel: "off" });
-			session = made.session;
-			assert.deepEqual(made.extensionsResult.errors, []);
-			await session.bindExtensions({ mode: "print", onError: (e: unknown) => errors.push(e) });
-			assert.deepEqual([...summaries, ...foreground], [], "opening a journal cannot trigger generation");
-			session.subscribe((e: any) => {
-				if (e.type === "message_end" && e.message.role === "assistant") events.push(e.message.stopReason);
-				if (e.type === "tool_execution_end") effects.push(e.toolName);
-				if (e.type === "compaction_end" && e.result && (mode === "steer" || mode === "followUp"))
-					late = session.prompt("LATE_DIRECTION", { streamingBehavior: mode });
-			});
-			await session.prompt((mode === "goal" ? "/goal " : "") + "CURRENT_TASK");
+			const startSession = async () => {
+				const beforeOpen = summaries.length + foreground.length;
+				const loader = new DefaultResourceLoader({ cwd: dir, agentDir: dir, settingsManager: settings, noExtensions: true,
+					noSkills: true, noPromptTemplates: true, noContextFiles: true, additionalExtensionPaths: withGoal ? [resolve(goalEntry!)] : [],
+					extensionFactories: [(pi: any) => {
+						if (mode === "filtered") pi.on("context", (event: any) => ({
+							messages: event.messages.filter((m: any) => m.customType !== "fixture-rpc"),
+						}));
+						if (warm) pi.registerTool({ name: "page", label: "Page", description: "Read synthetic fixture",
+							parameters: { type: "object", properties: {} }, execute: async (call: string) => ({
+								content: [{ type: "text", text: call === "page-1" ? "FIRST_PAGE" : "LAST_PAGE" + "b".repeat(104000) }], details: {} }) });
+						pi.on("session_start", (_: any, ctx: any) => {
+							for (const p of providers) ctx.modelRegistry.registerProvider(p,
+								{ ...ctx.modelRegistry.getRegisteredProviderConfig(p), apiKey: "offline-fixture", models: [{ ...route, provider: p }] });
+						});
+						pi.on("session_before_compact", (e: any) => {
+							if (e.requestAdmission) admissions++;
+							if (mode === "veto") return { cancel: true };
+						});
+						pi.on("input", async (e: any) => { if (e.text === "LATE_DIRECTION") await new Promise(r => setTimeout(r, 20)); });
+					}, async pi => { await multiAccount(pi); }] });
+				await loader.reload();
+				const made = await createAgentSession({ cwd: dir, agentDir: dir, settingsManager: settings, sessionManager: manager,
+					resourceLoader: loader, model: route, thinkingLevel: "off" });
+				session = made.session;
+				assert.deepEqual(made.extensionsResult.errors, []);
+				await session.bindExtensions({ mode: "print", onError: (e: unknown) => errors.push(e) });
+				assert.equal(summaries.length + foreground.length, beforeOpen, "opening a journal cannot trigger generation");
+				session.subscribe((e: any) => {
+					if (e.type === "message_end" && e.message.role === "assistant") events.push(e.message.stopReason);
+					if (e.type === "tool_execution_end") effects.push(e.toolName);
+					if (e.type === "compaction_end" && e.result && (mode === "steer" || mode === "followUp"))
+						late = session.prompt("LATE_DIRECTION", { streamingBehavior: mode });
+				});
+			};
+			await startSession();
+			await session.prompt((withGoal ? "/goal " : "") + "CURRENT_TASK");
+			if (repair) {
+				const settle = async (status: string) => {
+					const until = Date.now() + 3000;
+					while (goal()?.status !== status && Date.now() < until) await new Promise(r => setTimeout(r, 10));
+					await session.waitForIdle();
+					assert.deepEqual(errors, []);
+					assert.equal(goal()?.status, status);
+				};
+				await settle("paused");
+				const flight = open();
+				assert.ok(flight);
+				if (mode === "reopen") {
+					await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+					session.dispose(); session = undefined;
+					manager = SessionManager.open(seed.getSessionFile()!);
+					await startSession();
+				}
+				await session.prompt("/goal resume");
+				await settle("paused");
+				assert.deepEqual(events, ["aborted", "aborted"]);
+				const end = session.messages.findLast((m: any) => m.role === "assistant");
+				assert.equal(end.usage.totalTokens, 0);
+				assert.match(end.errorMessage, /summary.*check.*\/compact .*before resuming/i);
+				await assert.rejects(session.compact());
+				assert.equal(open(), flight);
+				assert.equal(summaries.length, 1);
+				assert.deepEqual([...foreground, ...effects], []);
+				await session.compact("Keep rules, last instructions, receipts and next steps. Do not repeat finished work.");
+				assert.equal(open(), undefined);
+				assert.equal(manager.getBranch().slice(start).filter(e => e.type === "compaction").length, 1);
+				const steps = summaries.length;
+				assert.ok(steps > 1 && summaries.slice(1).some(body => body.includes("Keep rules")));
+				await session.prompt("/goal resume");
+				await settle("complete");
+				assert.equal(summaries.length, steps);
+				assert.ok(foreground[0].includes("NEW_SUMMARY"));
+				assert.deepEqual(effects, ["goal_complete"]);
+				return;
+			}
 			if (mode === "goal") {
 				const until = Date.now() + 5000;
 				while (goal()?.status !== "complete" && !errors.length && Date.now() < until) await new Promise(r => setTimeout(r, 10));
@@ -227,7 +294,19 @@ for (const mode of ["plain", "goal", "small", "steer", "followUp", "escape", "ab
 			const saved = entries.filter(e => e.type === "compaction");
 			assert.deepEqual(errors, []);
 			assert.equal(session.model.provider, provider);
-			assert.equal(admissions, mode === "small" || mode === "disabled" ? 0 : 1);
+			if (warm) {
+				assert.equal(admissions, 0);
+				assert.equal(saved.length, 0);
+				assert.equal(summaries.length, 0);
+				assert.deepEqual(events, ["toolUse", "toolUse", "stop"]);
+				assert.deepEqual(effects, ["page", "page"]);
+				assert.equal(foreground.length, 3);
+				assert.ok(foreground.every(body => !body.includes("LOCAL_ONLY")));
+				for (const marker of ["PRESERVE_RULE", "CURRENT_TASK", "FIRST_PAGE", "LAST_PAGE"]) assert.equal(foreground[2].split(marker).length, 2);
+				return;
+			}
+			assert.equal(admissions, small || mode === "disabled" ? 0 : 1);
+			if (mode === "fits-open") { assert.ok(open()); assert.equal(summaries.length, 0); }
 			assert.equal(users.filter((e: any) => JSON.stringify(e.message.content).includes("CURRENT_TASK")).length, 1);
 			if (["escape", "abort", "veto", "disabled"].includes(mode)) {
 				assert.equal(saved.length, 0);
@@ -237,7 +316,7 @@ for (const mode of ["plain", "goal", "small", "steer", "followUp", "escape", "ab
 				if (mode === "escape" || mode === "abort") assert.deepEqual(events, ["aborted"], "user cancellation is not a provider error");
 				return;
 			}
-			assert.equal(saved.length, mode === "small" ? 0 : 1);
+			assert.equal(saved.length, small ? 0 : 1);
 			assert.equal(events.includes("error"), false);
 			assert.ok(!entries.some((e: any) => e.message?.stopReason === "error"));
 			if (saved.length) {

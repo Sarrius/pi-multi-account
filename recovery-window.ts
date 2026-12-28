@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { convertToLlm } from "@earendil-works/pi-coding-agent";
 import type { RecoveryProjectionSession } from "./recovery-session.ts";
 
@@ -87,12 +88,44 @@ export function destinationBudget(model: RecoveryModel, reserveTokens?: number, 
 	};
 }
 
-export function fitsDestination(payload: any, model: RecoveryModel, reserveTokens?: number): boolean {
+// A measurement comes only from a successful response in this run. The
+// journal, transformed projection and provider body each have their own
+// prefix. The journal is a preflight hint only, never dispatch authority.
+type Prefix = { count: number; digest: string };
+export type CodexSample = { journal?: Prefix; projection?: Prefix; wire?: Prefix & { tokens: number } };
+export type CodexMeasurement = { journal?: Prefix; projection: Prefix; wire: Prefix; credit: number };
+export type CodexMeter = { sample: CodexSample; previous?: CodexMeasurement };
+
+export function measureCodexInput(sample: CodexSample, usage: any): CodexMeasurement | undefined {
+	const { projection, wire } = sample;
+	if (!projection || !wire || !usage || ![usage.input, usage.cacheRead, usage.cacheWrite, usage.output, usage.totalTokens]
+		.every(n => Number.isSafeInteger(n) && n >= 0)) return;
+	const input = usage.input + usage.cacheRead + usage.cacheWrite;
+	// Do not extrapolate a compression ratio to new data. Reject implausibly
+	// low counters and keep headroom on top of the reported *whole* input.
+	if (usage.output < 1 || input + usage.output !== usage.totalTokens || input < wire.tokens / 2) return;
+	const credit = wire.tokens - Math.ceil(input * 1.08) - 2048;
+	if (credit > 0) return { journal: sample.journal, projection, wire, credit };
+}
+
+function codexWireCredit(serialized: string, model: RecoveryModel, tokens: number, meter: CodexMeter) {
+	const body = JSON.parse(serialized);
+	if (body?.model !== model.id || !Array.isArray(body.input) || !body.input.length || "previous_response_id" in body) return 0;
+	const { input, max_output_tokens, ...envelope } = body;
+	const digest = (count: number) => createHash("sha256").update(JSON.stringify([envelope, input.slice(0, count)])).digest("hex");
+	meter.sample.wire = { count: input.length, digest: digest(input.length), tokens };
+	const prior = meter.previous;
+	return prior && input.length > prior.wire.count && digest(prior.wire.count) === prior.wire.digest ? prior.credit : 0;
+}
+
+export function fitsDestination(payload: any, model: RecoveryModel, reserveTokens?: number, meter?: CodexMeter): boolean {
 	const output = payload?.max_output_tokens ?? payload?.max_completion_tokens ?? payload?.max_tokens ?? payload?.generationConfig?.maxOutputTokens;
 	const budget = destinationBudget(model, reserveTokens, output);
 	const serialized = JSON.stringify(payload);
-	return typeof serialized === "string" && Buffer.byteLength(serialized) <= budget.requestBytes &&
-		inputTokens(serialized, model, false) <= budget.inputTokens;
+	if (typeof serialized !== "string" || Buffer.byteLength(serialized) > budget.requestBytes) return false;
+	const tokens = inputTokens(serialized, model, false);
+	const credit = meter && model.api === "openai-codex-responses" ? codexWireCredit(serialized, model, tokens, meter) : 0;
+	return tokens - credit <= budget.inputTokens;
 }
 
 /** Never carry usage for a different prefix into Pi's SDK output clamp. Leave
@@ -117,11 +150,14 @@ export function copyForDestination(messages: readonly any[], model: RecoveryMode
 export interface DestinationSettings {
 	protectedText: string;
 	transcriptText?: string;
+	/** Estimate only: a folded retry must still compare the original system updates. */
+	foldedTranscriptText?: string;
 	reserveTokens?: number;
 	keepRecentTokens?: number;
 }
 
-function protectedSize({ protectedText, transcriptText = "" }: DestinationSettings) {
+function protectedSize({ protectedText, transcriptText: original, foldedTranscriptText }: DestinationSettings) {
+	const transcriptText = foldedTranscriptText ?? original ?? "";
 	// These are alternative representations of the same prefix, not two prompts.
 	return {
 		tokens: Math.max(estimateRecoveryTokens(protectedText), estimateRecoveryTokens(transcriptText)) + 1024,
@@ -135,6 +171,26 @@ export function fitsProtectedPrefix(model: RecoveryModel, settings: DestinationS
 	return prefix.tokens < budget.inputTokens && prefix.bytes < budget.requestBytes;
 }
 
+const projectionHash = (settings: DestinationSettings) =>
+	createHash("sha256").update(JSON.stringify([settings.protectedText, settings.transcriptText]));
+function serializeProjected(message: any) {
+	return JSON.stringify(convertToLlm([message]).map(
+		({ details, nestedCalls, diagnostics, usage, timestamp, provider, model, api, ...publicMessage }: any) => publicMessage));
+}
+
+// Record the same public representation used by the early budget vote,
+// independently of what context hooks removed, inserted or repositioned.
+export function journalPrefix(messages: readonly any[], model: RecoveryModel, settings: DestinationSettings): Prefix | undefined {
+	const hash = projectionHash(settings);
+	let count = 0;
+	for (const m of copyForDestination(messages, model)) {
+		if (m.role === "system") continue;
+		hash.update(serializeProjected(m));
+		count++;
+	}
+	if (count) return { count, digest: hash.digest("hex") };
+}
+
 type DestinationPlan = { kind: "blocked" } | { kind: "compact" } |
 	{ kind: "full"; outputRoom: number; messages: any[]; remainingTokens: number; remainingBytes: number };
 
@@ -142,22 +198,32 @@ type DestinationPlan = { kind: "blocked" } | { kind: "compact" } |
  * the next prompt. Always re-plan on the actual outgoing messages. Never add
  * a message from the journal: it may have been removed by another extension. */
 export function planDestination(messages: readonly any[], _session: RecoveryProjectionSession, model: RecoveryModel,
-	settings: DestinationSettings): DestinationPlan {
+	settings: DestinationSettings, meter?: CodexMeter): DestinationPlan {
 	const budget = destinationBudget(model, settings.reserveTokens);
 	let { tokens, bytes } = protectedSize(settings);
 	if (tokens >= budget.inputTokens || bytes >= budget.requestBytes) return { kind: "blocked" };
 	const copy = copyForDestination(messages, model);
+	const hash = meter && projectionHash(settings);
+	const prior = meter?.previous;
+	let count = 0, credit = 0;
 	for (const message of copy) {
 		// System messages are already charged in protectedText. Runtime-only
 		// details (possibly very large) do not go to the model.
 		if (message.role === "system") continue;
-		const serialized = JSON.stringify(convertToLlm([message]).map(
-			({ details, nestedCalls, diagnostics, usage, timestamp, provider, model, api, ...publicMessage }: any) => publicMessage));
+		const serialized = serializeProjected(message);
 		bytes += Buffer.byteLength(serialized);
 		if (bytes > budget.requestBytes) return { kind: "compact" };
 		tokens += inputTokens(serialized, model, true);
-		if (tokens > budget.inputTokens) return { kind: "compact" };
+		hash?.update(serialized);
+		count++;
+		if (prior && count === prior.projection.count && hash?.copy().digest("hex") === prior.projection.digest)
+			credit = prior.credit;
+		if (tokens > budget.inputTokens + (prior?.credit ?? 0)) return { kind: "compact" };
 	}
+	if (tokens - credit > budget.inputTokens) return { kind: "compact" };
+	if (meter && !credit) meter.previous = undefined;
+	if (meter && hash && count) meter.sample.projection = { count, digest: hash.digest("hex") };
+	// A measured prefix can postpone a cut, never enlarge the requested output.
 	return { kind: "full", messages: copy, outputRoom: budget.outputRoom(tokens),
-		remainingTokens: budget.inputTokens - tokens, remainingBytes: budget.requestBytes - bytes };
+		remainingTokens: budget.inputTokens - tokens + credit, remainingBytes: budget.requestBytes - bytes };
 }
